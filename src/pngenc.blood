@@ -628,6 +628,8 @@ priv fn DeflateScratch.new(mode: CompressMode) -> DeflateScratch {
     }
 }
 
+const CHAIN_BLOCK_TOKENS: u64 = 12_288
+
 @inline(always)
 @overflow(wrap)
 priv fn hash4_15(w4: u32) -> u64 {
@@ -701,43 +703,6 @@ priv fn chain_find_match4(
     (best_len, best_dist)
 }
 
-const BLOCK_SPLIT_MIN_BYTES: u64 = 5_000
-const BLOCK_SPLIT_CHECK_OBS: u64 = 512
-
-/// libdeflate / zune-image content-change block splitting check over 10 observation buckets
-/// (8 literal buckets + 2 match-length buckets). Returns true to end the block, otherwise
-/// merges `new_obs` into `obs`.
-@inline
-@overflow(wrap)
-priv fn should_end_block(
-    mut obs: [u32; 10], mut new_obs: [u32; 10],
-    mut num_obs: u64, mut num_new: u64, block_len: u64,
-) -> bool {
-    if num_obs > 0 {
-        let total_delta: u64 = 0
-        for i in 0..10u64 {
-            let expected = obs[i].to_u64() * num_new
-            let actual = new_obs[i].to_u64() * num_obs
-            total_delta += if expected >= actual { expected - actual } else { actual - expected }
-        }
-        let num_items = num_obs + num_new
-        let cutoff = ((num_new * 200) >> 9) * num_obs
-        if block_len < 10_000 && num_items < 8_192 {
-            cutoff += (cutoff * (8_192 - num_items)) >> 13
-        }
-        if total_delta + (block_len >> 12) * num_obs >= cutoff {
-            return true
-        }
-    }
-    for i in 0..10u64 {
-        obs[i] += new_obs[i]
-        new_obs[i] = 0u32
-    }
-    num_obs += num_new
-    num_new = 0
-    false
-}
-
 /// Stronger L2-resident 4-byte hash-chain + O(1) 3-byte hash + full zlib-style lazy DEFLATE.
 /// Recovers zlib-L6 / `b581f39`-class compression ratios while running fully in parallel across stripes.
 @overflow(wrap)
@@ -757,7 +722,7 @@ priv fn deflate_chunk_chain_into(
     let htbl3 = sc.head3.view_of_mut()
     let prev = sc.prev.view_of_mut()
     let tbuf = sc.toks.view_of_mut()
-    if htbl.len() < 32_768 || htbl3.len() < 16_384 || prev.len() < 32_768 || tbuf.len() < BLOCK_MAX_TOKENS + 8 {
+    if htbl.len() < 32_768 || htbl3.len() < 16_384 || prev.len() < 32_768 || tbuf.len() < CHAIN_BLOCK_TOKENS + 8 {
         emit_stored_span(mut bw, mut out, data, 0, n, is_last_block)
         return
     }
@@ -768,10 +733,6 @@ priv fn deflate_chunk_chain_into(
     }
     let lit_freq = [0u32; 286]
     let dist_freq = [0u32; 30]
-    let obs = [0u32; 10]
-    let new_obs = [0u32; 10]
-    let num_obs: u64 = 0
-    let num_new: u64 = 0
 
     let max_depth: u64 = 6
     let max_lazy: u64 = 8
@@ -786,24 +747,12 @@ priv fn deflate_chunk_chain_into(
     let prev_dist: u64 = 0
 
     while at < n {
-        if prev_len == 0 {
-            let do_split = if nt >= BLOCK_MAX_TOKENS {
-                true
-            } else if num_new >= BLOCK_SPLIT_CHECK_OBS && at - block_start >= BLOCK_SPLIT_MIN_BYTES && n - at >= BLOCK_SPLIT_MIN_BYTES {
-                should_end_block(mut obs, mut new_obs, mut num_obs, mut num_new, at - block_start)
-            } else {
-                false
-            }
-            if do_split {
-                emit_dynamic_block(mut bw, mut out, data, block_start, at, tbuf, nt, mut lit_freq, dist_freq, false)
-                block_start = at
-                nt = 0
-                for i in 0..286u64 { lit_freq[i] = 0u32 }
-                for i in 0..30u64 { dist_freq[i] = 0u32 }
-                for i in 0..10u64 { obs[i] = 0u32; new_obs[i] = 0u32 }
-                num_obs = 0
-                num_new = 0
-            }
+        if nt >= CHAIN_BLOCK_TOKENS && prev_len == 0 && n - at >= 4_096 {
+            emit_dynamic_block(mut bw, mut out, data, block_start, at, tbuf, nt, mut lit_freq, dist_freq, false)
+            block_start = at
+            nt = 0
+            for i in 0..286u64 { lit_freq[i] = 0u32 }
+            for i in 0..30u64 { dist_freq[i] = 0u32 }
         }
         if at >= safe_end {
             if prev_len >= 3 {
@@ -839,8 +788,6 @@ priv fn deflate_chunk_chain_into(
                     tbuf[nt] = 0x8000_0000u32 | ((rle_len - 3).to_u32() << 15u32)
                     lit_freq[257 + lc] += 1u32
                     dist_freq[0] += 1u32
-                    new_obs[if rle_len >= 9 { 9 } else { 8 }] += 1u32
-                    num_new += 1
                     nt += 1
                     let _ = chain_insert4(mut htbl, mut htbl3, mut prev, data, at)
                     at += rle_len
@@ -874,8 +821,6 @@ priv fn deflate_chunk_chain_into(
                     tbuf[nt] = 0x8000_0000u32 | ((mlen - 3).to_u32() << 15u32) | (mdist - 1).to_u32()
                     lit_freq[257 + lc] += 1u32
                     dist_freq[dc] += 1u32
-                    new_obs[if mlen >= 9 { 9 } else { 8 }] += 1u32
-                    num_new += 1
                     nt += 1
                     let next_at = at + mlen
                     let ins_lim = std.num.min<u64>(next_at, safe_end)
@@ -898,8 +843,6 @@ priv fn deflate_chunk_chain_into(
                 let b = data[at].to_u64()
                 tbuf[nt] = b.to_u32()
                 lit_freq[b] += 1u32
-                new_obs[((b >> 5) & 6) | (b & 1)] += 1u32
-                num_new += 1
                 nt += 1
                 at += 1
             }
@@ -916,18 +859,13 @@ priv fn deflate_chunk_chain_into(
                 let lb = data[at - 1].to_u64()
                 tbuf[nt] = lb.to_u32()
                 lit_freq[lb] += 1u32
-                new_obs[((lb >> 5) & 6) | (lb & 1)] += 1u32
-                num_new += 1
                 nt += 1
-                if nt >= BLOCK_MAX_TOKENS {
+                if nt >= CHAIN_BLOCK_TOKENS && n - at >= 4_096 {
                     emit_dynamic_block(mut bw, mut out, data, block_start, at, tbuf, nt, mut lit_freq, dist_freq, false)
                     block_start = at
                     nt = 0
                     for i in 0..286u64 { lit_freq[i] = 0u32 }
                     for i in 0..30u64 { dist_freq[i] = 0u32 }
-                    for i in 0..10u64 { obs[i] = 0u32; new_obs[i] = 0u32 }
-                    num_obs = 0
-                    num_new = 0
                 }
                 if mlen >= max_lazy || at + 1 >= safe_end {
                     let lc = LEN_CODE[mlen].to_u64()
@@ -935,8 +873,6 @@ priv fn deflate_chunk_chain_into(
                     tbuf[nt] = 0x8000_0000u32 | ((mlen - 3).to_u32() << 15u32) | (mdist - 1).to_u32()
                     lit_freq[257 + lc] += 1u32
                     dist_freq[dc] += 1u32
-                    new_obs[if mlen >= 9 { 9 } else { 8 }] += 1u32
-                    num_new += 1
                     nt += 1
                     let next_at = at + mlen
                     let ins_lim = std.num.min<u64>(next_at, safe_end)
@@ -963,8 +899,6 @@ priv fn deflate_chunk_chain_into(
                 tbuf[nt] = 0x8000_0000u32 | ((prev_len - 3).to_u32() << 15u32) | (prev_dist - 1).to_u32()
                 lit_freq[257 + lc] += 1u32
                 dist_freq[dc] += 1u32
-                new_obs[if prev_len >= 9 { 9 } else { 8 }] += 1u32
-                num_new += 1
                 nt += 1
                 let next_at = (at - 1) + prev_len
                 let ins_lim = std.num.min<u64>(next_at, safe_end)
