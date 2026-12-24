@@ -1158,9 +1158,13 @@ Extra multi-IDAT 4,610-chunk case (`syn_many_idat_8k.png -2`, 7 alternating roun
 | Peak memory | Within `0.2–0.7 MiB` on benchmark images (`oversize -2` 1T `56.3 -> 56.9` / 8T `69.3 -> 70.1 MiB`); `-36 MiB` on `syn_many_idat_8k` |
 | `unsafe` / checksums / bounds / atomic write | **0 `unsafe`** in `src/`; all CRCs, Adler-32s, bounds checks, and `Fs.write_atomic` intact |
 
-### Round 4 Amendment (24 Dec 2026, William): per-file 10% limit dropped
+### Round 4 Amendment (24 Dec 2026): keeping the faster saving; per-file 10% limit dropped
 
-On 24 Dec 2026 William amended `PLAN.md`:
+On 24 Dec 2026 William was told that the faster saving cut save time by 23–29% on 8 cores
+but broke the 10% per-large-file limit that the supervisor (Vampir) had chosen, and replied:
+"That's a huge speed improvement! We should definitely keep it". William decided to keep the
+faster saving; the size limits — both the original ones and the amended ones below — were
+chosen by the supervisor when updating `PLAN.md`:
 - **Rule 2 (no single file > 100 KiB more than 10% larger than `8c58d80`) is DROPPED.**
 - **Rule 1 stays**: total bytes over all 457 test outputs must stay `<= 1.10x` `8c58d80`
   (`<= +10%`), and decoded output pixels must remain 100% identical to `8c58d80`.
@@ -1300,7 +1304,7 @@ Kept speed commits on `opt-io` (8 total, 7 active on default path + `635a14b` on
 
 ### Independent verification of Round 4 (`opt-io` `1d798ed`, supervisor, clean clone, 24 Dec 2026)
 
-**Round 4 experiment tally:** **32 experiments** (`#37`–`#68`), of which **8 speed commits** are kept in the final state (`635a14b`, `d5bff7e`, `7692f24`, `82bcd47`, `655622e`, `787f0e4`, `6f31d11`, `51a32ea`) and **24 were undone** (counting the re-applied shallower search `#63` and `#68`). `#38` `Fast` default and `#42` fixed `Up` were undone earlier under the original per-file 10% limit and later re-applied and kept (`#64` / `#65`) after William's 24 Dec 2026 amendment. Note that `#66` (`6f31d11`, fixed `Up` on all RGB rows after row 0) and `#67` (`51a32ea`, `ffpng`-style zero-residual fast path in `wave8_rgb_up_paeth`) were extra experiments run after the decision, beyond the queued recheck.
+**Round 4 experiment tally:** **32 experiments** (`#37`–`#68`), of which **8 speed commits** are kept in the final state (`635a14b`, `d5bff7e`, `7692f24`, `82bcd47`, `655622e`, `787f0e4`, `6f31d11`, `51a32ea`) and **24 were undone** (counting the re-applied shallower search `#63` and `#68`). `#38` `Fast` default and `#42` fixed `Up` were undone earlier under the supervisor's original per-file 10% limit and later re-applied and kept (`#64` / `#65`) after William decided to keep the faster saving and the supervisor dropped that per-file limit. Note that `#66` (`6f31d11`, fixed `Up` on all RGB rows after row 0) and `#67` (`51a32ea`, `ffpng`-style zero-residual fast path in `wave8_rgb_up_paeth`) were extra experiments run after the decision, beyond the queued recheck.
 
 **File-size basis:** all size percentages compare the **same input image at the same scale**, saved by `8c58d80` and by the final version (`1d798ed`, default mode).
 
