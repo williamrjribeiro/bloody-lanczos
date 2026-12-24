@@ -628,6 +628,67 @@ priv fn emit_1px_f32(v: simd<f32, 4>, opaque: bool, mut out: [u8], p: u64) {
     }
 }
 
+/// Dedicated opaque 6-tap fused vertical pass (separate small function so LLVM keeps all
+/// weights and packing constants in YMM registers without translucent register pressure).
+priv fn vert_emit_6_opaque(
+    r0: [f32], r1: [f32], r2: [f32], r3: [f32], r4: [f32], r5: [f32],
+    w0: f32, w1: f32, w2: f32, w3: f32, w4: f32, w5: f32,
+    ow: u64, mut out_row: [u8],
+) {
+    let len = ow * 4
+    if r0.len() < len || r1.len() < len || r2.len() < len || r3.len() < len || r4.len() < len || r5.len() < len || out_row.len() < len {
+        return
+    }
+    let octs = ow / 8
+    let lim = octs * 32
+    if octs > 0 && out_row.len() >= lim {
+        let s0 = r0[0..lim]; let s1 = r1[0..lim]; let s2 = r2[0..lim]
+        let s3 = r3[0..lim]; let s4 = r4[0..lim]; let s5 = r5[0..lim]
+        let v0 = std.simd.f32x8.splat(w0); let v1 = std.simd.f32x8.splat(w1); let v2 = std.simd.f32x8.splat(w2)
+        let v3 = std.simd.f32x8.splat(w3); let v4 = std.simd.f32x8.splat(w4); let v5 = std.simd.f32x8.splat(w5)
+        for g in 0..octs {
+            let k = g * 32
+            let a0 = v0 * std.simd.f32x8.load_slice(s0, k)
+            let a1 = v0 * std.simd.f32x8.load_slice(s0, k + 8)
+            let a2 = v0 * std.simd.f32x8.load_slice(s0, k + 16)
+            let a3 = v0 * std.simd.f32x8.load_slice(s0, k + 24)
+            a0 = std.simd.f32x8.fma(v1, std.simd.f32x8.load_slice(s1, k), a0)
+            a1 = std.simd.f32x8.fma(v1, std.simd.f32x8.load_slice(s1, k + 8), a1)
+            a2 = std.simd.f32x8.fma(v1, std.simd.f32x8.load_slice(s1, k + 16), a2)
+            a3 = std.simd.f32x8.fma(v1, std.simd.f32x8.load_slice(s1, k + 24), a3)
+            a0 = std.simd.f32x8.fma(v2, std.simd.f32x8.load_slice(s2, k), a0)
+            a1 = std.simd.f32x8.fma(v2, std.simd.f32x8.load_slice(s2, k + 8), a1)
+            a2 = std.simd.f32x8.fma(v2, std.simd.f32x8.load_slice(s2, k + 16), a2)
+            a3 = std.simd.f32x8.fma(v2, std.simd.f32x8.load_slice(s2, k + 24), a3)
+            a0 = std.simd.f32x8.fma(v3, std.simd.f32x8.load_slice(s3, k), a0)
+            a1 = std.simd.f32x8.fma(v3, std.simd.f32x8.load_slice(s3, k + 8), a1)
+            a2 = std.simd.f32x8.fma(v3, std.simd.f32x8.load_slice(s3, k + 16), a2)
+            a3 = std.simd.f32x8.fma(v3, std.simd.f32x8.load_slice(s3, k + 24), a3)
+            a0 = std.simd.f32x8.fma(v4, std.simd.f32x8.load_slice(s4, k), a0)
+            a1 = std.simd.f32x8.fma(v4, std.simd.f32x8.load_slice(s4, k + 8), a1)
+            a2 = std.simd.f32x8.fma(v4, std.simd.f32x8.load_slice(s4, k + 16), a2)
+            a3 = std.simd.f32x8.fma(v4, std.simd.f32x8.load_slice(s4, k + 24), a3)
+            a0 = std.simd.f32x8.fma(v5, std.simd.f32x8.load_slice(s5, k), a0)
+            a1 = std.simd.f32x8.fma(v5, std.simd.f32x8.load_slice(s5, k + 8), a1)
+            a2 = std.simd.f32x8.fma(v5, std.simd.f32x8.load_slice(s5, k + 16), a2)
+            a3 = std.simd.f32x8.fma(v5, std.simd.f32x8.load_slice(s5, k + 24), a3)
+            emit_8px_f32(a0, a1, a2, a3, true, mut out_row, k)
+        }
+    }
+    let u0 = std.simd.f32x4.splat(w0); let u1 = std.simd.f32x4.splat(w1); let u2 = std.simd.f32x4.splat(w2)
+    let u3 = std.simd.f32x4.splat(w3); let u4 = std.simd.f32x4.splat(w4); let u5 = std.simd.f32x4.splat(w5)
+    for x in octs * 8..ow {
+        let k = x * 4
+        let acc = u0 * std.simd.f32x4.load_slice(r0, k)
+        acc = std.simd.f32x4.fma(u1, std.simd.f32x4.load_slice(r1, k), acc)
+        acc = std.simd.f32x4.fma(u2, std.simd.f32x4.load_slice(r2, k), acc)
+        acc = std.simd.f32x4.fma(u3, std.simd.f32x4.load_slice(r3, k), acc)
+        acc = std.simd.f32x4.fma(u4, std.simd.f32x4.load_slice(r4, k), acc)
+        acc = std.simd.f32x4.fma(u5, std.simd.f32x4.load_slice(r5, k), acc)
+        emit_1px_f32(acc, true, mut out_row, k)
+    }
+}
+
 /// Dedicated 6-tap fused vertical + unpremultiply pass (zero inner bounds checks via pre-slicing).
 priv fn vert_emit_6(
     r0: [f32], r1: [f32], r2: [f32], r3: [f32], r4: [f32], r5: [f32],
@@ -892,12 +953,21 @@ priv fn vert_emit_row(
         let o0 = offs[0]; let o1 = offs[1]; let o2 = offs[2]
         let o3 = offs[3]; let o4 = offs[4]; let o5 = offs[5]
         if o0 <= rlim && o1 <= rlim && o2 <= rlim && o3 <= rlim && o4 <= rlim && o5 <= rlim {
-            vert_emit_6(
-                rows[o0..o0 + len], rows[o1..o1 + len], rows[o2..o2 + len],
-                rows[o3..o3 + len], rows[o4..o4 + len], rows[o5..o5 + len],
-                w[wat], w[wat + 1], w[wat + 2], w[wat + 3], w[wat + 4], w[wat + 5],
-                ow, opaque, mut out_row,
-            )
+            if opaque {
+                vert_emit_6_opaque(
+                    rows[o0..o0 + len], rows[o1..o1 + len], rows[o2..o2 + len],
+                    rows[o3..o3 + len], rows[o4..o4 + len], rows[o5..o5 + len],
+                    w[wat], w[wat + 1], w[wat + 2], w[wat + 3], w[wat + 4], w[wat + 5],
+                    ow, mut out_row,
+                )
+            } else {
+                vert_emit_6(
+                    rows[o0..o0 + len], rows[o1..o1 + len], rows[o2..o2 + len],
+                    rows[o3..o3 + len], rows[o4..o4 + len], rows[o5..o5 + len],
+                    w[wat], w[wat + 1], w[wat + 2], w[wat + 3], w[wat + 4], w[wat + 5],
+                    ow, false, mut out_row,
+                )
+            }
             return
         }
     }
