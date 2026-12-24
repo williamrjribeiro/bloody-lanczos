@@ -626,8 +626,10 @@ priv fn f32x8_bits(v: simd<f32, 8>) -> simd<i32, 8> {
 @inline(always)
 @overflow(wrap)
 priv fn store_low_bytes(lo: simd<f32, 8>, hi: simd<f32, 8>, force_alpha: bool, mut out: [u8], at: u64) {
-    let m255 = std.simd.i32x8.splat(255i32)
-    let ab = (f32x8_bits(lo) & m255) | ((f32x8_bits(hi) & m255) << std.simd.i32x8.splat(8i32))
+    // For biased integers in [BIAS, BIAS + 255] (0x4b40_0000 .. 0x4b40_00ff), byte 1 is always
+    // 0x00, so `lo | (hi << 8)` packs `lo` into byte 0 and `hi` into byte 1 without `& 255`;
+    // `m0` and `m1` only read bytes 0 and 1 of each 32-bit lane.
+    let ab = f32x8_bits(lo) | (f32x8_bits(hi) << std.simd.i32x8.splat(8i32))
     let buf = [0u8; 32]
     std.simd.i32x8.store(ab, mut buf, 0)
     let m0 = std.simd.u8x16.from_array([0, 4, 8, 12, 16, 16, 16, 16, 1, 5, 9, 13, 16, 16, 16, 16])
