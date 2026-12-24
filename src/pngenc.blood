@@ -703,11 +703,12 @@ priv fn chain_find_match4(
     (best_len, best_dist)
 }
 
-/// Stronger L2-resident 4-byte hash-chain + O(1) 3-byte hash + full zlib-style lazy DEFLATE.
-/// Recovers zlib-L6 / `b581f39`-class compression ratios while running fully in parallel across stripes.
+/// Stronger L2-resident 4-byte hash-chain + O(1) 3-byte hash + full zlib-style lazy DEFLATE,
+/// with PNG row-stride match hints (LastPNG: probe `at - row_stride` before hash-chain walk).
 @overflow(wrap)
 priv fn deflate_chunk_chain_into(
-    data: [u8], is_last_block: bool, first_chunk: bool, mut sc: DeflateScratch, mut bw: BitsOut, mut out: Vec<u8>,
+    data: [u8], is_last_block: bool, first_chunk: bool, row_stride: u64,
+    mut sc: DeflateScratch, mut bw: BitsOut, mut out: Vec<u8>,
 ) {
     let n = data.len()
     if n == 0 {
@@ -738,6 +739,9 @@ priv fn deflate_chunk_chain_into(
     let max_lazy: u64 = 8
     let nice_len: u64 = 64
     let max_insert: u64 = 16
+    let use_stride = row_stride >= 4 && row_stride <= WINDOW
+    let stride_dc = if use_stride { dist_sym(row_stride) } else { 0u64 }
+    let stride_dm1 = if use_stride { (row_stride - 1).to_u32() } else { 0u32 }
 
     let at: u64 = 0
     let block_start: u64 = 0
@@ -799,6 +803,32 @@ priv fn deflate_chunk_chain_into(
             }
         }
 
+        // LastPNG row-stride match hint: probe exact same column in previous filtered row
+        // (`at - row_stride`) before touching the hash table / chain.
+        let row_len: u64 = 0
+        if prev_len == 0 && use_stride && at >= row_stride {
+            let rcand = at - row_stride
+            if std.bytes.load_u32_le(data, rcand) == w4 {
+                let max_l = std.num.min<u64>(MAX_MATCH, n - at)
+                row_len = match_len_simd(data, at, rcand, max_l)
+                if row_len >= max_lazy && row_len >= rle_len {
+                    let lc = LEN_CODE[row_len].to_u64()
+                    tbuf[nt] = 0x8000_0000u32 | ((row_len - 3).to_u32() << 15u32) | stride_dm1
+                    lit_freq[257 + lc] += 1u32
+                    dist_freq[stride_dc] += 1u32
+                    nt += 1
+                    let _ = chain_insert4(mut htbl, mut htbl3, mut prev, data, at)
+                    let next_at = at + row_len
+                    let ins_lim = std.num.min<u64>(next_at, safe_end)
+                    if ins_lim > at + 2 {
+                        let _ = chain_insert4(mut htbl, mut htbl3, mut prev, data, ins_lim - 1)
+                    }
+                    at = next_at
+                    continue
+                }
+            }
+        }
+
         let h4 = hash4_15(w4)
         let head_pos = htbl[h4].to_u64()
         htbl[h4] = (at + 1).to_u32()
@@ -811,6 +841,10 @@ priv fn deflate_chunk_chain_into(
         if prev_len == 0 {
             let seed_l: u64 = if rle_len >= 4 { rle_len } else { 2 }
             let seed_d: u64 = if rle_len >= 4 { 1 } else { 0 }
+            if row_len > seed_l {
+                seed_l = row_len
+                seed_d = row_stride
+            }
             let (mlen, mdist) = chain_find_match4(
                 data, at, n, w4, head_pos, prev, h3_pos, seed_l, seed_d, max_depth, nice_len,
             )
@@ -1115,27 +1149,32 @@ priv fn deflate_chunk_into(
 }
 
 priv fn deflate_chunk_dispatch(
-    data: [u8], is_last_block: bool, first_chunk: bool, mode: CompressMode,
+    data: [u8], is_last_block: bool, first_chunk: bool, row_stride: u64, mode: CompressMode,
     mut sc: DeflateScratch, mut bw: BitsOut, mut out: Vec<u8>,
 ) {
     match mode {
         .Fast => deflate_chunk_into(data, is_last_block, first_chunk, mut sc, mut bw, mut out),
-        .Balanced => deflate_chunk_chain_into(data, is_last_block, first_chunk, mut sc, mut bw, mut out),
+        .Balanced => deflate_chunk_chain_into(data, is_last_block, first_chunk, row_stride, mut sc, mut bw, mut out),
     }
 }
 
-/// Compresses `data` into raw RFC 1951 blocks inside `out` using `mode`.
-pub fn deflate_stripe(data: [u8], is_last: bool, mode: CompressMode) -> Vec<u8> {
+/// Compresses `data` into raw RFC 1951 blocks inside `out` using `mode` and optional PNG `row_stride` hint.
+priv fn deflate_stripe_with_stride(data: [u8], is_last: bool, row_stride: u64, mode: CompressMode) -> Vec<u8> {
     let out = Vec.with_capacity_u8(data.len() / 2 + 64)
     let bw = BitsOut { acc: 0, nb: 0 }
     let sc = DeflateScratch.new(mode)
-    deflate_chunk_dispatch(data, is_last, true, mode, mut sc, mut bw, mut out)
+    deflate_chunk_dispatch(data, is_last, true, row_stride, mode, mut sc, mut bw, mut out)
     if is_last {
         align_bits(mut bw, mut out)
     } else {
         emit_sync_flush(mut bw, mut out)
     }
     out
+}
+
+/// Compresses `data` into raw RFC 1951 blocks inside `out` using `mode`.
+pub fn deflate_stripe(data: [u8], is_last: bool, mode: CompressMode) -> Vec<u8> {
+    deflate_stripe_with_stride(data, is_last, 0u64, mode)
 }
 
 // --------------------- Parallel striped PNG encoder ---------------------
@@ -1311,7 +1350,7 @@ priv fn fused_opaque_stripe(
             let used = fill_rows * stride
             let slice = chunk_buf.view_of()[0..used]
             adler = std.compress.deflate.adler32_from(adler, slice)
-            deflate_chunk_dispatch(slice, is_last && is_final_row, first_chunk, mode, mut sc, mut bw, mut zbytes)
+            deflate_chunk_dispatch(slice, is_last && is_final_row, first_chunk, stride, mode, mut sc, mut bw, mut zbytes)
             first_chunk = false
             fill_rows = 0
         }
@@ -1367,7 +1406,7 @@ priv fn filter_and_compress_stripe(
         }
     }
     let adler = std.compress.deflate.adler32(raw)
-    let zbytes = deflate_stripe(raw, is_last, mode)
+    let zbytes = deflate_stripe_with_stride(raw, is_last, stride, mode)
     StripeOut { zbytes, adler, raw_len }
 }
 
