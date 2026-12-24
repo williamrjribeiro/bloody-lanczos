@@ -61,6 +61,7 @@ test "wave8_rgb_up_paeth and decode_fast match image.png_decode on alternating U
     let patterns: Vec<Vec<u8>> = [
         [2, 4],
         [4, 2, 4, 4, 2, 2, 4, 2],
+        [2, 3, 4, 3, 2, 4, 3, 4],
         [4],
         [2],
         [3],
