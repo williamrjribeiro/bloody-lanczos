@@ -10,6 +10,7 @@
 /out/
 /bin/
 /testdata/real/big/
+/testdata/synthetic/big/
 /testdata/**/*_x[2-5].png
 /testdata/**/*_div[2-5].png
 /results/tmp/

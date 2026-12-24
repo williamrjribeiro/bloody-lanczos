@@ -4,6 +4,8 @@
 Deterministic (fixed seed, fixed ICC date). Most PNGs are written by hand with
 zlib + struct so that bit depth, colour type, interlacing and chunks are exact.
 Ends by verifying every file and printing a table; exits 1 on any surprise.
+
+--big additionally writes testdata/synthetic/big/ (git-ignored, about 38 MB).
 """
 
 import io
@@ -257,12 +259,53 @@ def valid_files():
     return files
 
 
+def reviewer_files():
+    """Edge cases for decoder branches: tRNS keys and data after IEND."""
+    files = []
+    w, h = 24, 8
+    x, y = grid(w, h)
+
+    # 16-bit: the key and its neighbour differ only in the low byte.
+    levels = np.array([0x1234, 0x1256, 0x0000, 0x8000, 0xFFFF, 0x3412])
+    grey = levels[(x // 2 + y // 2) % len(levels)]
+    files.append(("syn_grey16_trns.png", png(grey, GREY, 16, trns=struct.pack(">H", 0x1234)),
+                  "16-bit grey tRNS key 0x1234; 0x1256 shares its high byte and must stay opaque"))
+    colours = np.array([[0x1234, 0x5678, 0x9ABC], [0x1256, 0x5699, 0x9ADE], [0, 0, 0],
+                        [0xFFFF, 0x8000, 0x0100], [0x1234, 0x5678, 0x9ADE]])
+    rgb = colours[(x // 2 + y // 2) % len(colours)]
+    files.append(("syn_rgb16_trns.png", png(rgb, RGB, 16, trns=struct.pack(">3H", *colours[0])),
+                  "16-bit RGB tRNS key 1234/5678/9ABC; other pixels share its high bytes and must stay opaque"))
+    for depth, key in ((2, 1), (4, 5)):
+        samples = (x // 2 + y // 2) % (1 << depth)
+        files.append((f"syn_grey{depth}_trns.png", png(samples, GREY, depth, trns=struct.pack(">H", key)),
+                      f"{depth}-bit grey tRNS key {key} (in unscaled sample units)"))
+    junk = bytes((i * 89 + 13) % 256 for i in range(100))
+    files.append(("syn_trailing_after_iend.png", png(colour_pattern(24, 16), RGB) + junk,
+                  "100 junk bytes after IEND; must be accepted"))
+    return files
+
+
+def many_idat():
+    """Noise RGB 4096x3072 with its IDAT split into 8 KiB chunks, as libpng does."""
+    w, h = 4096, 3072
+    pixels = np.random.default_rng(8192).integers(0, 256, (h, w * 3), dtype=np.uint8)
+    raw = np.zeros((h, w * 3 + 1), dtype=np.uint8)  # filter type 0 on every row
+    raw[:, 1:] = pixels
+    stream = zlib.compress(raw.tobytes(), 1)
+    out = [SIG, chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, RGB, 0, 0, 0))]
+    out += [chunk(b"IDAT", stream[i:i + 8192]) for i in range(0, len(stream), 8192)]
+    out.append(chunk(b"IEND", b""))
+    return b"".join(out)
+
+
 def chunk_offsets(data):
     """Yields (offset, kind, length) for each chunk."""
     pos = 8
     while pos + 12 <= len(data):
         n = struct.unpack(">I", data[pos:pos + 4])[0]
         yield pos, data[pos + 4:pos + 8], n
+        if data[pos + 4:pos + 8] == b"IEND":
+            return
         pos += 12 + n
 
 
@@ -308,13 +351,23 @@ def main():
     for d in (SYN, BAD):
         d.mkdir(parents=True, exist_ok=True)
     print(f"{'file':40} {'bytes':>8}  result")
-    for name, data, _ in valid_files():
+    for name, data, _ in valid_files() + reviewer_files():
         path = SYN / name
         path.write_bytes(data)
         loaded, info = pillow_loads(path)
         good = loaded and crcs_ok(data)
         ok &= good
         print(f"synthetic/{name:30} {len(data):8}  {'ok' if good else 'FAIL'}: {info}")
+    if "--big" in sys.argv[1:]:
+        (SYN / "big").mkdir(exist_ok=True)
+        data = many_idat()
+        path = SYN / "big" / "syn_many_idat_8k.png"
+        path.write_bytes(data)
+        loaded, info = pillow_loads(path)
+        count = sum(k == b"IDAT" for _, k, _ in chunk_offsets(data))
+        good = loaded and crcs_ok(data) and count > 4096
+        ok &= good
+        print(f"synthetic/big/{path.name} {len(data):9}  {'ok' if good else 'FAIL'}: {info}, {count} IDAT chunks")
     # badcrc: Pillow does not check IDAT CRCs, so it loads; notpng.txt is a valid PNG.
     expect_load = {"badcrc.png", "notpng.txt"}
     for name, data, _ in invalid_files():
