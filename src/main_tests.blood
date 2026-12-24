@@ -82,7 +82,7 @@ test "run shrinks with rounding and keeps alpha and colour chunks" {
         let out = pngio.scan(out_bytes)?
         assert out.w == 5 && out.h == 2 && out.color == 6
         assert out.colour_chunks.view_of().eq(gama)
-        let img = pngio.decode(out_bytes)?
+        let img = pngio.decode(out_bytes, out)?
         assert img.pixels[3] == 100
     }
 }
@@ -178,7 +178,7 @@ test "output too large is refused from the header alone" {
         push_chunk(mut huge, b"IDAT", b"\x78\x9c\x03\x00\x00\x00\x00\x01")
         push_chunk(mut huge, b"IEND", [])
         let r = failing_run(["/in/extra.png", "5"], huge)?
-        assert r == "1|blood_lanczos: error: /in/extra.png: output image 100000x100000 (10000000000 pixels) is over the limit of 67108864 pixels\n"
+        assert r == "1|blood_lanczos: error: /in/extra.png: output image 100000x100000 is too large (the PNG encoder takes at most 67108864 pixels and 268435456 bytes of RGBA rows)\n"
     }
 }
 
@@ -195,5 +195,151 @@ test "write failure leaves no output and no temp file" {
         assert std.sys.Stdio.Capture.stdout_text()? == ""
         assert names("/w")? == "a.png a_x2.png"
         assert names("/w/a_x2.png")? == "keep"
+    }
+}
+
+/// A w x h opaque image of pseudo-random pixels (compresses badly, so IDAT is large).
+priv fn noise(w: u32, h: u32) -> image.Image {
+    let px: Vec<u8> = []
+    let s: u64 = 12345
+    for _ in 0..w.to_u64() * h.to_u64() {
+        for _ in 0..3u64 {
+            s = (s * 1103515245 + 12345) % 2147483648
+            px.push((s >> 16).to_u8())
+        }
+        px.push(255)
+    }
+    image.Image { w, h, pixels: move px }
+}
+
+/// A header-only PNG (IHDR, a tiny IDAT, IEND) claiming `w` x `h` RGBA8.
+priv fn header_only(w: u32, h: u32) -> Vec<u8> {
+    let ihdr: Vec<u8> = []
+    for v in [w, h] {
+        ihdr.push((v >> 24).to_u8())
+        ihdr.push(((v >> 16) & 255).to_u8())
+        ihdr.push(((v >> 8) & 255).to_u8())
+        ihdr.push((v & 255).to_u8())
+    }
+    ihdr.push_bytes(b"\x08\x06\x00\x00\x00")
+    let png: Vec<u8> = []
+    png.push_bytes(pngio.SIGNATURE)
+    push_chunk(mut png, b"IHDR", ihdr)
+    push_chunk(mut png, b"IDAT", b"\x78\x9c\x03\x00\x00\x00\x00\x01")
+    push_chunk(mut png, b"IEND", [])
+    png
+}
+
+/// The type names of every chunk in `png`, joined with spaces.
+priv fn chunk_names(png: [u8]) -> str {
+    let names: Vec<str> = []
+    let at: u64 = 8
+    while at + 8 <= png.len() {
+        let len = (png[at].to_u64() << 24) | (png[at + 1].to_u64() << 16) | (png[at + 2].to_u64() << 8) | png[at + 3].to_u64()
+        names.push(std.text.from_utf8_lossy(png[at + 4..at + 8]))
+        at += 12 + len
+    }
+    std.text.join(names, " ")
+}
+
+test "a PNG split into more than 4096 IDAT chunks converts" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        let plain = image.png_encode(noise(64, 64))?
+        // signature (8) + IHDR (25), then one IDAT, then IEND.
+        let idat_len = (plain[33].to_u64() << 24) | (plain[34].to_u64() << 16) | (plain[35].to_u64() << 8) | plain[36].to_u64()
+        let split: Vec<u8> = []
+        split.push_bytes(plain.view_of()[0..33])
+        let at: u64 = 41
+        let count: u64 = 0
+        while at < 41 + idat_len {
+            let stop = std.num.min(at + 2, 41 + idat_len)
+            push_chunk(mut split, b"IDAT", plain.view_of()[at..stop])
+            at = stop
+            count += 1
+        }
+        push_chunk(mut split, b"IEND", [])
+        assert count > 4096
+        std.sys.Fs.make_dir_all("/m")?
+        std.sys.Fs.write("/m/many.png", split)?
+        assert run(["/m/many.png", "-2"]) == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert pngio.scan(std.sys.Fs.read("/m/many_div2.png")?)?.w == 32
+    }
+}
+
+test "an output the encoder would refuse is refused before decoding" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        // 8192 x 8192 is exactly 64 Mi pixels, but 8192 RGBA rows of 1 + 4 * 8192 bytes are
+        // over the encoder's 256 MiB.
+        let r = failing_run(["/in/extra.png", "2"], header_only(4096, 4096))?
+        assert r == "1|blood_lanczos: error: /in/extra.png: output image 8192x8192 is too large (the PNG encoder takes at most 67108864 pixels and 268435456 bytes of RGBA rows)\n"
+    }
+}
+
+test "a huge IHDR with a large factor is refused without overflow" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        let r = failing_run(["/in/extra.png", "5"], header_only(2147483647, 2147483647))?
+        assert r == "1|blood_lanczos: error: /in/extra.png: output image 10737418235x10737418235 is too large (the PNG encoder takes at most 67108864 pixels and 268435456 bytes of RGBA rows)\n"
+    }
+}
+
+test "data after IEND is ignored" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        let png = image.png_encode(gradient(4, 4, 255))?
+        png.push_bytes(b"trailing garbage after IEND")
+        std.sys.Fs.make_dir_all("/e")?
+        std.sys.Fs.write("/e/t.png", png)?
+        assert run(["/e/t.png", "2"]) == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert pngio.scan(std.sys.Fs.read("/e/t_x2.png")?)?.w == 8
+    }
+}
+
+test "iCCP is dropped for grey sources and kept for colour sources" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        // A 2 x 1 8-bit grey PNG; its IDAT is zlib of rows [0, 10, 200].
+        let grey: Vec<u8> = []
+        grey.push_bytes(pngio.SIGNATURE)
+        push_chunk(mut grey, b"IHDR", b"\x00\x00\x00\x02\x00\x00\x00\x01\x08\x00\x00\x00\x00")
+        push_chunk(mut grey, b"iCCP", b"p\x00\x00\x78\x9c\x03\x00\x00\x00\x00\x01")
+        push_chunk(mut grey, b"gAMA", b"\x00\x00\xb1\x8f")
+        push_chunk(mut grey, b"IDAT", b"\x78\x01\x01\x03\x00\xfc\xff\x00\x0a\xc8\x00\xdf\x00\xd3")
+        push_chunk(mut grey, b"IEND", [])
+        std.sys.Fs.make_dir_all("/g")?
+        std.sys.Fs.write("/g/grey.png", grey)?
+        assert run(["/g/grey.png", "2"]) == 0
+        assert chunk_names(std.sys.Fs.read("/g/grey_x2.png")?) == "IHDR gAMA IDAT IEND"
+        let plain = image.png_encode(gradient(2, 2, 255))?
+        let iccp: Vec<u8> = []
+        push_chunk(mut iccp, b"iCCP", b"p\x00\x00\x78\x9c\x03\x00\x00\x00\x00\x01")
+        std.sys.Fs.write("/g/rgb.png", pngio.insert_after_ihdr(move plain, iccp))?
+        assert run(["/g/rgb.png", "2"]) == 0
+        assert chunk_names(std.sys.Fs.read("/g/rgb_x2.png")?) == "IHDR iCCP IDAT IEND"
+    }
+}
+
+test "a stdout failure after the write says the file was written" {
+    provide { std.sys.MemFs, std.sys.Stdio.Full, std.sys.Env.Test } {
+        put_png("/s/a.png", gradient(3, 3, 255))?
+        assert run(["/s/a.png", "2"]) == 1
+        assert names("/s")? == "a.png a_x2.png"
+    }
+    assert stdout_failed("/s/a_x2.png") == "wrote /s/a_x2.png but could not print its path to stdout"
+}
+
+test "an invalid tRNS is reported as such" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        let plain = image.png_encode(gradient(3, 3, 128))?
+        let trns: Vec<u8> = []
+        push_chunk(mut trns, b"tRNS", b"\x00\x01")
+        let r = failing_run(["/in/extra.png", "2"], pngio.insert_after_ihdr(move plain, trns))?
+        assert r == "1|blood_lanczos: error: /in/extra.png: corrupt PNG: invalid tRNS chunk\n"
+    }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        let plain = image.png_encode(gradient(3, 3, 255))?
+        let trns: Vec<u8> = []
+        push_chunk(mut trns, b"tRNS", b"\x00\x01\x00\x02")
+        let r = failing_run(["/in/extra.png", "2"], pngio.insert_after_ihdr(move plain, trns))?
+        assert r == "1|blood_lanczos: error: /in/extra.png: corrupt PNG: invalid tRNS chunk\n"
     }
 }

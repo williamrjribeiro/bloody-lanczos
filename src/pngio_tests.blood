@@ -57,6 +57,13 @@ priv fn scan_error(data: [u8]) -> str {
     }
 }
 
+priv fn output_refused(w: u64, h: u64) -> bool {
+    match try check_output(w, h) {
+        .Ok(_) => false,
+        .Err(e) => e is .OutputTooLarge { .. },
+    }
+}
+
 /// Offset of the IDAT chunk in a `png_encode` output (signature + IHDR).
 const IDAT_AT: u64 = 33
 
@@ -154,6 +161,17 @@ test "scan collects colour chunks in order and skips others" {
     assert s2.colour_chunks.view_of().eq(iccp)
 }
 
+test "scan records the end of IEND and checks tRNS" {
+    let png = sample_png()?
+    let n = png.len()
+    png.push_bytes(b"junk")
+    assert scan(png)?.end == n
+    let trns = one_chunk(b"tRNS", b"\x00\x01\x00\x02\x00\x03")
+    assert scan(insert_at(png, IDAT_AT, trns))?.w == 3
+    let short = one_chunk(b"tRNS", b"\x00\x01")
+    assert scan_error(insert_at(png, IDAT_AT, short)) == "corrupt PNG: invalid tRNS chunk"
+}
+
 test "push_chunk writes a correct CRC" {
     let c = one_chunk(b"IEND", [])
     assert c.view_of().eq(b"\x00\x00\x00\x00IEND\xae\x42\x60\x82")
@@ -169,7 +187,7 @@ test "inserted chunks survive a decode round trip" {
     assert s.w == 5 && s.h == 4 && s.color == 6
     assert s.colour_chunks.view_of().eq(chunks)
     assert png.view_of()[IDAT_AT..IDAT_AT + chunks.len()].eq(chunks)
-    let back = decode(png)?
+    let back = decode(png, s)?
     assert back.w == 5 && back.h == 4
     assert back.pixels.view_of().eq(sample_image(5, 4, 128).pixels)
 }
@@ -192,8 +210,8 @@ test "decode maps decoder failures" {
     }
     push_chunk(mut bad, b"IDAT", junk)
     push_chunk(mut bad, b"IEND", [])
-    assert scan(bad)?.w == 3
-    let msg = match try decode(bad) {
+    let bad_scan = scan(bad)?
+    let msg = match try decode(bad, bad_scan) {
         .Ok(_) => "ok",
         .Err(e) => e.message(),
     }
@@ -201,14 +219,17 @@ test "decode maps decoder failures" {
 }
 
 test "output limit" {
-    check_output(8192, 8192)?
-    let refused = match try check_output(8193, 8192) {
-        .Ok(_) => false,
-        .Err(e) => e is .OutputTooLarge { .. },
-    }
-    assert refused
-    let msg = (Error.OutputTooLarge { w: 10, h: 20, limit: 100 }).message()
-    assert msg == "output image 10x20 (200 pixels) is over the limit of 100 pixels"
+    check_output(8191, 8192)?
+    check_output(1, 53_687_091)?
+    assert output_refused(1, 53_687_092)
+    assert output_refused(8192, 8192)
+    assert output_refused(8193, 8191)
+    assert output_refused(67_108_865, 1)
+    assert output_refused(1, 67_108_865)
+    assert output_refused(std.u64.MAX, std.u64.MAX)
+    assert output_refused(10_737_418_235, 10_737_418_235)
+    let msg = (Error.OutputTooLarge { w: 10, h: 20 }).message()
+    assert msg == "output image 10x20 is too large (the PNG encoder takes at most 67108864 pixels and 268435456 bytes of RGBA rows)"
 }
 
 test "read and write through MemFs" {

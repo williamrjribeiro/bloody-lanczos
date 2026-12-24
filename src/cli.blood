@@ -42,7 +42,7 @@ pub fn Error.message(e: Error) -> str {
 pub fn Error.exit_code(e: Error) -> u8 {
     match e {
         .SameAsInput { .. } => 1,
-        _ => 2,
+        .ArgCount { .. } | .RelativePath { .. } | .NotPngName { .. } | .BadFactor { .. } => 2,
     }
 }
 
@@ -52,7 +52,7 @@ pub fn Error.wants_usage(e: Error) -> bool {
 }
 
 /// Parses exactly one of `2 3 4 5 -2 -3 -4 -5`; nothing else (no `+2`, `02`, `2.0`).
-pub fn parse_factor(text: str) -> Factor fails { Error } {
+priv fn parse_factor(text: str) -> Factor fails { Error } {
     let n = text.len()
     let neg = n == 2 && text.byte(0) == '-'
     if n != 1 && !neg { fail Error.BadFactor { text: text.clone() } }
@@ -63,7 +63,7 @@ pub fn parse_factor(text: str) -> Factor fails { Error } {
 }
 
 /// True when `path` ends in `.png`, ignoring ASCII case.
-pub fn has_png_ext(path: str) -> bool {
+priv fn has_png_ext(path: str) -> bool {
     let n = path.len()
     if n < 4 { return false }
     path.byte(n - 4) == '.' && lower(path.byte(n - 3)) == 'p' && lower(path.byte(n - 2)) == 'n' && lower(path.byte(n - 1)) == 'g'
@@ -80,7 +80,7 @@ pub fn Factor.tag(f: Factor) -> str {
 
 /// The output path for `input` (which ends in `.png`, any case): same folder,
 /// `<stem>_x<k>.png` or `<stem>_div<k>.png`.
-pub fn output_path(input: str, f: Factor) -> str {
+priv fn output_path(input: str, f: Factor) -> str {
     let stem: view str = input[0..input.len() - 4]
     let out = stem.to_owned()
     out.push(f.tag())
