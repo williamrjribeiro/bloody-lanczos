@@ -1,0 +1,110 @@
+/// Command line: argument validation, the output size rule and output naming.
+namespace blood_lanczos.cli
+
+/// A scale factor: `k` times larger (`up`) or `k` times smaller, `k` in 2..=5.
+@derive(Copy, Eq, Show)
+pub struct Factor {
+    pub k: u32
+    pub up: bool
+}
+
+/// A validated request: read `input`, write `output`, scale by `factor`.
+pub struct Request {
+    pub input: str
+    pub output: str
+    pub factor: Factor
+}
+
+/// Why the command line was refused.
+pub enum Error {
+    ArgCount { got: u64 }
+    RelativePath { path: str }
+    NotPngName { path: str }
+    BadFactor { text: str }
+    SameAsInput { path: str }
+}
+
+/// The usage line printed after a usage error.
+pub const USAGE: str = "usage: blood_lanczos /absolute/path/image.png FACTOR   (FACTOR: 2 3 4 5 to enlarge, -2 -3 -4 -5 to shrink)"
+
+/// What went wrong, as one line of text (no prefix, no newline).
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .ArgCount { got } => "expected 2 arguments (an absolute .png path and a factor), got $got",
+        .RelativePath { path } => "input path must be absolute (start with '/'): $path",
+        .NotPngName { path } => "input path must end in .png: $path",
+        .BadFactor { text } => "invalid factor '$text': must be one of 2, 3, 4, 5, -2, -3, -4, -5",
+        .SameAsInput { path } => "output path would be the input path: $path",
+    }
+}
+
+/// The process exit status for `e`: 2 for usage errors.
+pub fn Error.exit_code(e: Error) -> u8 {
+    match e {
+        .SameAsInput { .. } => 1,
+        _ => 2,
+    }
+}
+
+/// True for errors that should be followed by the usage line.
+pub fn Error.wants_usage(e: Error) -> bool {
+    e.exit_code() == 2
+}
+
+/// Parses exactly one of `2 3 4 5 -2 -3 -4 -5`; nothing else (no `+2`, `02`, `2.0`).
+pub fn parse_factor(text: str) -> Factor fails { Error } {
+    let n = text.len()
+    let neg = n == 2 && text.byte(0) == '-'
+    if n != 1 && !neg { fail Error.BadFactor { text: text.clone() } }
+    let d = text.byte(n - 1)
+    if d < '2' || d > '5' { fail Error.BadFactor { text: text.clone() } }
+    let k: u8 = d - '0'
+    Factor { k: k.to_u32(), up: !neg }
+}
+
+/// True when `path` ends in `.png`, ignoring ASCII case.
+pub fn has_png_ext(path: str) -> bool {
+    let n = path.len()
+    if n < 4 { return false }
+    path.byte(n - 4) == '.' && lower(path.byte(n - 3)) == 'p' && lower(path.byte(n - 2)) == 'n' && lower(path.byte(n - 1)) == 'g'
+}
+
+priv fn lower(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+/// The `_x<k>` or `_div<k>` tag that goes between the stem and `.png`.
+pub fn Factor.tag(f: Factor) -> str {
+    if f.up { "_x${f.k}" } else { "_div${f.k}" }
+}
+
+/// The output path for `input` (which ends in `.png`, any case): same folder,
+/// `<stem>_x<k>.png` or `<stem>_div<k>.png`.
+pub fn output_path(input: str, f: Factor) -> str {
+    let stem: view str = input[0..input.len() - 4]
+    let out = stem.to_owned()
+    out.push(f.tag())
+    out.push(".png")
+    out
+}
+
+/// One output axis for an input axis of `n` pixels: `n * k` up, or `n / k` rounded half
+/// up (never below 1) down.
+pub fn scaled(n: u32, f: Factor) -> u64 {
+    let n64 = n.to_u64()
+    let k = f.k.to_u64()
+    if f.up { return n64 * k }
+    std.num.max((2 * n64 + k) / (2 * k), 1u64)
+}
+
+/// Validates the two arguments (path, factor) and derives the output path.
+pub fn parse(args: Vec<str>) -> Request fails { Error } {
+    if args.len() != 2 { fail Error.ArgCount { got: args.len() } }
+    let input = args[0].clone()
+    if !input.starts_with("/") { fail Error.RelativePath { path: input } }
+    if !has_png_ext(input) { fail Error.NotPngName { path: input } }
+    let factor = parse_factor(args[1])?
+    let output = output_path(input, factor)
+    if output == input { fail Error.SameAsInput { path: input } }
+    Request { input, output, factor }
+}

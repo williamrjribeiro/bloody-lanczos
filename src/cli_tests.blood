@@ -1,0 +1,127 @@
+namespace blood_lanczos.cli
+
+priv fn factor_refused(text: str) -> bool {
+    match try parse_factor(text) {
+        .Ok(_) => false,
+        .Err(e) => e is .BadFactor { .. },
+    }
+}
+
+priv fn parse_code(args: Vec<str>) -> u8 {
+    match try parse(args) {
+        .Ok(_) => 0,
+        .Err(e) => e.exit_code(),
+    }
+}
+
+test "every valid factor parses" {
+    assert parse_factor("2")? == Factor { k: 2, up: true }
+    assert parse_factor("3")? == Factor { k: 3, up: true }
+    assert parse_factor("4")? == Factor { k: 4, up: true }
+    assert parse_factor("5")? == Factor { k: 5, up: true }
+    assert parse_factor("-2")? == Factor { k: 2, up: false }
+    assert parse_factor("-3")? == Factor { k: 3, up: false }
+    assert parse_factor("-4")? == Factor { k: 4, up: false }
+    assert parse_factor("-5")? == Factor { k: 5, up: false }
+}
+
+test "invalid factors are refused" {
+    assert factor_refused("1")
+    assert factor_refused("0")
+    assert factor_refused("6")
+    assert factor_refused("-1")
+    assert factor_refused("-6")
+    assert factor_refused("+2")
+    assert factor_refused("02")
+    assert factor_refused("x")
+    assert factor_refused("")
+    assert factor_refused("-")
+    assert factor_refused("2.0")
+    assert factor_refused(" 2")
+    assert factor_refused("--2")
+    assert factor_refused("22")
+}
+
+test "bad factor message names the text" {
+    let msg = match try parse_factor("+2") {
+        .Ok(_) => "",
+        .Err(e) => e.message(),
+    }
+    assert msg == "invalid factor '+2': must be one of 2, 3, 4, 5, -2, -3, -4, -5"
+}
+
+test "png extension check ignores case only on the extension" {
+    assert has_png_ext("/a/photo.png")
+    assert has_png_ext("/a/photo.PNG")
+    assert has_png_ext("/a/photo.Png")
+    assert has_png_ext("/.png")
+    assert !has_png_ext("/a/photo.jpg")
+    assert !has_png_ext("/a/photo.png.bak")
+    assert !has_png_ext("/a/photopng")
+    assert !has_png_ext("png")
+    assert !has_png_ext("")
+}
+
+test "output names" {
+    let x2 = Factor { k: 2, up: true }
+    let d3 = Factor { k: 3, up: false }
+    assert output_path("/photo.png", x2) == "/photo_x2.png"
+    assert output_path("/photo.PNG", x2) == "/photo_x2.png"
+    assert output_path("/a/b.c.png", d3) == "/a/b.c_div3.png"
+    assert output_path("/dir.png/x.png", d3) == "/dir.png/x_div3.png"
+    assert output_path("/home/u/My Pics/ä.png", Factor { k: 5, up: true }) == "/home/u/My Pics/ä_x5.png"
+    assert output_path("/x/.png", Factor { k: 4, up: false }) == "/x/_div4.png"
+}
+
+test "size rule: enlarge multiplies" {
+    assert scaled(1, Factor { k: 2, up: true }) == 2
+    assert scaled(7, Factor { k: 5, up: true }) == 35
+    assert scaled(std.u32.MAX, Factor { k: 5, up: true }) == std.u32.MAX.to_u64() * 5
+}
+
+test "size rule: shrink rounds half up and keeps at least 1" {
+    let d2 = Factor { k: 2, up: false }
+    let d3 = Factor { k: 3, up: false }
+    let d4 = Factor { k: 4, up: false }
+    let d5 = Factor { k: 5, up: false }
+    assert scaled(1, d2) == 1
+    assert scaled(1, d5) == 1
+    assert scaled(2, d5) == 1
+    assert scaled(3, d2) == 2
+    assert scaled(5, d2) == 3
+    assert scaled(4, d3) == 1
+    assert scaled(5, d3) == 2
+    assert scaled(7, d3) == 2
+    assert scaled(6, d4) == 2
+    assert scaled(10, d4) == 3
+    assert scaled(12, d5) == 2
+    assert scaled(13, d5) == 3
+    assert scaled(100, d3) == 33
+    assert scaled(1000, d4) == 250
+}
+
+test "parse builds the request" {
+    let r = parse(["/tmp/in/photo.PNG", "-4"])?
+    assert r.input == "/tmp/in/photo.PNG"
+    assert r.output == "/tmp/in/photo_div4.png"
+    assert r.factor == Factor { k: 4, up: false }
+}
+
+test "parse refuses bad command lines with exit 2" {
+    assert parse_code([]) == 2
+    assert parse_code(["/a.png"]) == 2
+    assert parse_code(["/a.png", "2", "3"]) == 2
+    assert parse_code(["a.png", "2"]) == 2
+    assert parse_code(["./a.png", "2"]) == 2
+    assert parse_code(["/a.jpg", "2"]) == 2
+    assert parse_code(["/a.png", "7"]) == 2
+    assert parse_code(["/a.png", "2"]) == 0
+}
+
+test "error messages" {
+    assert (Error.ArgCount { got: 3 }).message() == "expected 2 arguments (an absolute .png path and a factor), got 3"
+    assert (Error.RelativePath { path: "a.png" }).message() == "input path must be absolute (start with '/'): a.png"
+    assert (Error.NotPngName { path: "/a.gif" }).message() == "input path must end in .png: /a.gif"
+    assert (Error.SameAsInput { path: "/a.png" }).exit_code() == 1
+    assert (Error.ArgCount { got: 0 }).wants_usage()
+}
