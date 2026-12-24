@@ -313,19 +313,23 @@ pub fn wave8_rgb_up_paeth(
     unfilter_rgb_span(mut raw, r7, r6, x - 21, row_bytes, f7, true)
 }
 
-/// Unfilters all `h` RGB8 rows in `raw` (`h * (1 + 3 * w)` bytes) in-place, keeping each row's
-/// pixels at `y * stride + 1`. Returns false if any filter byte is outside `0..=4`.
-pub fn unfilter_rgb_inplace(mut raw: [u8], w: u64, h: u64) -> bool {
+/// Unfilters rows `y_start .. y_end` of `raw` (`stride = 1 + 3 * w`) in-place.
+/// When `has_prev_above_start` is true, `y_start` must be `>= 1` and row `y_start - 1`
+/// must already be unfiltered. Returns false if any filter byte is outside `0..=4`.
+priv fn unfilter_rgb_range(
+    mut raw: [u8], w: u64, y_start: u64, y_end: u64, has_prev_above_start: bool,
+) -> bool {
     let row_bytes = w * 3
     let stride = row_bytes + 1
-    if raw.len() != h * stride { return false }
-    let y: u64 = 0
-    while y < h {
+    if y_start >= y_end || y_end * stride > raw.len() { return y_start == y_end }
+    let y = y_start
+    while y < y_end {
         let base = y * stride
         let f = raw[base]
         if f > 4u8 { return false }
+        let has_up = y > y_start || has_prev_above_start
         // 8-row mixed Up (2) / Paeth (4) AVX2 diagonal wavefront.
-        if y > 0 && h - y >= 8 && row_bytes >= 48 && (f == 2u8 || f == 4u8) {
+        if has_up && y_end - y >= 8 && row_bytes >= 48 && (f == 2u8 || f == 4u8) {
             let up_mask: u8 = 0u8
             let ok = for k in 0..8u64 {
                 let fk = raw[base + k * stride]
@@ -349,7 +353,7 @@ pub fn unfilter_rgb_inplace(mut raw: [u8], w: u64, h: u64) -> bool {
             }
         }
         // 8-row pure Average (3) wavefront from pkg/image.
-        if y > 0 && h - y >= 8 && row_bytes >= 48 && f == 3u8 {
+        if has_up && y_end - y >= 8 && row_bytes >= 48 && f == 3u8 {
             let all3 = for k in 1..8u64 {
                 if raw[base + k * stride] != 3u8 { break false }
             } else { true }
@@ -360,17 +364,169 @@ pub fn unfilter_rgb_inplace(mut raw: [u8], w: u64, h: u64) -> bool {
             }
         }
         let dst = base + 1
-        let prev = if y > 0 { dst - stride } else { 0 }
+        let prev = if has_up { dst - stride } else { 0 }
         if f == 0u8 {
             // In-place None is a no-op.
         } else if f == 1u8 {
             unfilter_sub3_simd(mut raw, dst, row_bytes)
         } else if f == 2u8 {
-            if y > 0 { unfilter_up_simd(mut raw, dst, prev, row_bytes) }
+            if has_up { unfilter_up_simd(mut raw, dst, prev, row_bytes) }
         } else {
-            unfilter_rgb_span(mut raw, dst, prev, 0, row_bytes, f, y > 0)
+            unfilter_rgb_span(mut raw, dst, prev, 0, row_bytes, f, has_up)
         }
         y += 1
+    }
+    true
+}
+
+/// Unfilters all `h` RGB8 rows in `raw` (`h * (1 + 3 * w)` bytes) in-place, keeping each row's
+/// pixels at `y * stride + 1`. Returns false if any filter byte is outside `0..=4`.
+pub fn unfilter_rgb_inplace(mut raw: [u8], w: u64, h: u64) -> bool {
+    let stride = w * 3 + 1
+    if raw.len() != h * stride { return false }
+    unfilter_rgb_range(mut raw, w, 0, h, false)
+}
+
+/// Unfilters one row `dst[0..row_bytes]` against an external `prev_row[0..row_bytes]`.
+@overflow(wrap)
+priv fn unfilter_rgb_row_ext_prev(mut dst: [u8], prev_row: [u8], row_bytes: u64, filter: u8) {
+    if filter == 0u8 || dst.len() < row_bytes || prev_row.len() < row_bytes { return }
+    if filter == 1u8 {
+        unfilter_sub3_simd(mut dst, 0, row_bytes)
+        return
+    }
+    if filter == 2u8 {
+        let i: u64 = 0
+        if row_bytes >= 64 {
+            let lim = row_bytes - 64
+            while i <= lim {
+                let c0 = std.simd.u8x32.load(dst, i)
+                let c1 = std.simd.u8x32.load(dst, i + 32)
+                let a0 = std.simd.u8x32.load(prev_row, i)
+                let a1 = std.simd.u8x32.load(prev_row, i + 32)
+                std.simd.u8x32.store(std.simd.u8x32.wrapping_add(c0, a0), mut dst, i)
+                std.simd.u8x32.store(std.simd.u8x32.wrapping_add(c1, a1), mut dst, i + 32)
+                i += 64
+            }
+        }
+        while i < row_bytes {
+            dst[i] = dst[i] + prev_row[i]
+            i += 1
+        }
+        return
+    }
+    if filter == 3u8 {
+        for i in 0..row_bytes {
+            let a: u32 = if i >= 3 { dst[i - 3].to_u32() } else { 0u32 }
+            let b: u32 = prev_row[i].to_u32()
+            dst[i] = dst[i] + ((a + b) >> 1u32).to_u8()
+        }
+        return
+    }
+    // Paeth (filter == 4)
+    for i in 0..row_bytes {
+        let a: i32 = if i >= 3 { dst[i - 3].to_i32() } else { 0i32 }
+        let b: i32 = prev_row[i].to_i32()
+        let c: i32 = if i >= 3 { prev_row[i - 3].to_i32() } else { 0i32 }
+        dst[i] = dst[i] + paeth_scalar(a, b, c)
+    }
+}
+
+/// Parallel in-place RGB8 unfilter exploiting `None` (0) and `Sub` (1) rows, which have zero
+/// dependency on the row above:
+/// - Pass 0 validates all `h` filter bytes and locates each chunk's first independent row.
+/// - Pass 1 unfilters each chunk's independent suffix `[first_indep .. c_rows)` in parallel
+///   across `std.tasks.par_for_chunks_mut` (chunk 0 starts at row 0).
+/// - Pass 2 snapshots each ready boundary row (`c * chunk_rows - 1`) and unfilters prefixes
+///   `[0 .. first_indep)` in parallel for every chunk whose predecessor finished its last row.
+/// - Pass 3 sequentially resolves any rare remaining prefix whose predecessor had no `None`/`Sub`.
+/// Bit-identical to `unfilter_rgb_inplace`, zero `unsafe`.
+pub fn unfilter_rgb_inplace_par(mut raw: [u8], w: u64, h: u64) -> bool needs { std.tasks.Tasks } {
+    let row_bytes = w * 3
+    let stride = row_bytes + 1
+    if raw.len() != h * stride { return false }
+    let threads = std.tasks.Tasks.width()
+    if threads <= 1 || h < 64 || raw.len() < 1_500_000 {
+        return unfilter_rgb_range(mut raw, w, 0, h, false)
+    }
+    let want_chunks = std.num.min<u64>(threads, h / 32)
+    if want_chunks <= 1 {
+        return unfilter_rgb_range(mut raw, w, 0, h, false)
+    }
+    let chunk_rows = (h + want_chunks - 1) / want_chunks
+    let n_chunks = (h + chunk_rows - 1) / chunk_rows
+    let first_indep = Vec.with_capacity<u64>(n_chunks)
+    let par_rows: u64 = 0
+    for c in 0..n_chunks {
+        let y0 = c * chunk_rows
+        let y1 = std.num.min<u64>(h, y0 + chunk_rows)
+        let c_rows = y1 - y0
+        let fi = if c == 0 { 0u64 } else { c_rows }
+        for dy in 0..c_rows {
+            let f = raw[(y0 + dy) * stride]
+            if f > 4u8 { return false }
+            if fi == c_rows && f <= 1u8 {
+                fi = dy
+            }
+        }
+        first_indep.push(fi)
+        par_rows += c_rows - fi
+    }
+    // Only spin up workers if parallel suffixes cover at least half of all rows.
+    if par_rows < h / 2 {
+        return unfilter_rgb_range(mut raw, w, 0, h, false)
+    }
+    let fi_view = first_indep.view_of()
+    let chunk_len = chunk_rows * stride
+    std.tasks.par_for_chunks_mut(mut raw, chunk_len, { c, mut chunk =>
+        let c_rows = chunk.len() / stride
+        let fi = fi_view[c]
+        if fi < c_rows {
+            let _ = unfilter_rgb_range(mut chunk, w, fi, c_rows, false)
+        }
+    })
+    // Snapshot ready boundary rows (last row of chunk c - 1 when chunk c - 1 had an independent row).
+    let prev_ready = Vec.filled<u8>(n_chunks, 0u8)
+    let prev_rows = Vec.zeroed_u8(n_chunks * row_bytes)
+    let par_prefixes: u64 = 0
+    for c in 1..n_chunks {
+        if first_indep[c] > 0 {
+            let prev_c_rows = chunk_rows
+            if first_indep[c - 1] < prev_c_rows {
+                prev_ready[c] = 1u8
+                let src_off = (c * chunk_rows - 1) * stride + 1
+                let dst_off = c * row_bytes
+                let _ = std.slice.copy_bytes(
+                    mut prev_rows.slice_mut(dst_off, dst_off + row_bytes),
+                    raw[src_off..src_off + row_bytes],
+                )
+                par_prefixes += 1
+            }
+        }
+    }
+    if par_prefixes >= 2 {
+        let pr_view = prev_ready.view_of()
+        let pb_view = prev_rows.view_of()
+        std.tasks.par_for_chunks_mut(mut raw, chunk_len, { c, mut chunk =>
+            if pr_view[c] != 0u8 {
+                let fi = fi_view[c]
+                let f0 = chunk[0]
+                let prev_row = pb_view[c * row_bytes..(c + 1) * row_bytes]
+                unfilter_rgb_row_ext_prev(mut chunk[1..stride], prev_row, row_bytes, f0)
+                if fi > 1 {
+                    let _ = unfilter_rgb_range(mut chunk, w, 1, fi, true)
+                }
+            }
+        })
+    } else {
+        for c in 1..n_chunks { prev_ready[c] = 0u8 }
+    }
+    for c in 1..n_chunks {
+        let fi = first_indep[c]
+        if fi > 0 && prev_ready[c] == 0u8 {
+            let y0 = c * chunk_rows
+            let _ = unfilter_rgb_range(mut raw, w, y0, y0 + fi, true)
+        }
     }
     true
 }
@@ -382,7 +538,7 @@ priv fn be32(data: [u8], at: u64) -> u32 {
 /// Decodes a scanned PNG, using the direct strided RGB8 path for non-interlaced 8-bit RGB8
 /// without `tRNS` (skipping redundant CRC re-checks and RGB8->RGBA8 expansion), and falling
 /// back to `pngio.decode` (`image.png_decode`) for all other colour types, depths, and Adam7.
-pub fn decode_fast(data: [u8], s: blood_lanczos.pngio.Scan) -> Decoded fails { blood_lanczos.pngio.Error } {
+pub fn decode_fast(data: [u8], s: blood_lanczos.pngio.Scan) -> Decoded needs { std.tasks.Tasks } fails { blood_lanczos.pngio.Error } {
     if s.color == 2u8 && s.depth == 8u8 && s.interlace == 0u8 && !s.has_trns {
         let w = s.w.to_u64()
         let h = s.h.to_u64()
@@ -451,7 +607,7 @@ pub fn decode_fast(data: [u8], s: blood_lanczos.pngio.Scan) -> Decoded fails { b
                 _ => fail blood_lanczos.pngio.Error.Corrupt,
             }
             let rslice = raw.view_of_mut()
-            if !unfilter_rgb_inplace(mut rslice, w, h) {
+            if !unfilter_rgb_inplace_par(mut rslice, w, h) {
                 fail blood_lanczos.pngio.Error.Corrupt
             }
             return Decoded.RgbStrided { w: s.w, h: s.h, stride, raw: move raw }

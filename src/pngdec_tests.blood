@@ -69,7 +69,7 @@ test "wave8_rgb_up_paeth and decode_fast match image.png_decode on alternating U
     for pat in patterns {
         let (png, want_rgba) = build_mixed_rgb_png(73, 25, pat)
         let s = blood_lanczos.pngio.scan(png)?
-        let dec = decode_fast(png, s)?
+        let dec = provide { std.tasks.Tasks.Deterministic } { decode_fast(png, s)? }
         let .RgbStrided { w, h, stride, raw } = dec else { assert false; return }
         assert w == 73 && h == 25 && stride == 1 + 73 * 3
         for y in 0..25u64 {
@@ -82,4 +82,31 @@ test "wave8_rgb_up_paeth and decode_fast match image.png_decode on alternating U
             }
         }
     }
+}
+
+test "unfilter_rgb_inplace_par matches sequential unfilter across Sub/None restart points and all-Paeth gaps" {
+    // 720 x 720 RGB8 (> 1.5 MiB) so the parallel path activates under PoolTasks.
+    let pat: Vec<u8> = [4, 2, 4, 4, 2, 3, 4, 2, 1, 4, 2, 0, 4, 2, 4, 4, 2]
+    let (png, want_rgba) = build_mixed_rgb_png(720, 720, pat)
+    let s = blood_lanczos.pngio.scan(png)?
+    let dec_mt = provide { std.tasks.PoolTasks } { decode_fast(png, s)? }
+    let dec_1t = provide { std.tasks.Tasks.Deterministic } { decode_fast(png, s)? }
+    let .RgbStrided { stride: st1, raw: r1, .. } = dec_1t else { assert false; return }
+    let .RgbStrided { stride: st8, raw: r8, .. } = dec_mt else { assert false; return }
+    assert st1 == st8 && r1 == r8
+    for y in 0..720u64 {
+        for x in 0..720u64 {
+            let ro = y * st8 + 1 + x * 3
+            let ao = (y * 720 + x) * 4
+            assert r8[ro] == want_rgba[ao]
+            assert r8[ro + 1] == want_rgba[ao + 1]
+            assert r8[ro + 2] == want_rgba[ao + 2]
+        }
+    }
+    // Verify invalid filter byte is rejected in parallel path.
+    let bad = Vec.zeroed_u8(720 * (1 + 720 * 3))
+    bad[400 * (1 + 720 * 3)] = 5u8
+    let bslice = bad.view_of_mut()
+    let ok = provide { std.tasks.PoolTasks } { unfilter_rgb_inplace_par(mut bslice, 720, 720) }
+    assert !ok
 }
