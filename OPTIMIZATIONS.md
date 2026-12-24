@@ -12,6 +12,10 @@ in each section; this file is the ledger that explains them.
   settings, focused on scaling speed only. Branch `opt-scale`, starting at `9efd16e`.
   Sources: the per-commit messages (each has a before/after table against its direct
   parent) and the compiler-setting benchmark run.
+- Round 4 (24 Dec 2026, from 13:04): faster PNG reading (`decode_ms`) and PNG
+  writing/saving (`encode_ms + write_ms`), leaving `src/resample.blood` and decoded
+  pixels untouched. Branch `opt-io`, starting at `8c58d80`. Sources: `results/opt3/changes.csv`,
+  the raw `bench4.py` CSVs in `results/opt3/`, and the per-commit messages.
 
 ## How to read the numbers
 
@@ -119,6 +123,25 @@ figure in brackets. Both are non-tiny sums against the effective parent unless n
 | 34 | Compiler: `BLOOD_CPU=generic`, `x86-64-v2` | 3 | rejected | ~26x slower | ~19x slower | 1T ~7.5x slower | build setting only |
 | 35 | Compiler: `BLOOD_CPU=x86-64-v4`, `native` (AVX-512) | 3 | not adopted (CPU-specific) | -5.5% / -7.6% | -10.4% / -8.5% | 1T -2.6% / -6.0% | build setting only |
 | 36 | Compiler: PGO | 3 | not buildable here | not measured | not measured | not measured | build setting only |
+| 37 | DEFLATE: static (fixed) Huffman block choice | 4 | undone (no measurable effect; 0 B saved) | read -2.1% / +6.6% | save +1.9% / -0.2% | +3.2% / +0.4% | 3583157, reverted by 5af3ccb |
+| 38 | DEFLATE: make existing `Fast` mode the default | 4 | undone (breaks size rule: 10 files >100 KiB over +10%, worst +17.0%) | read +0.1% / +2.9% | save -38.5% / -29.1% | -20.9% / -7.8% | 93653c5, reverted by 29fd0f2 |
+| 39 | DEFLATE: shallow hash chain (depth 4, lazy 6, nice 32, insert 6, no interior htbl3) | 4 | undone (breaks size rule: 8 files >100 KiB over +10%, worst +13.9%) | read +2.4% / +3.4% | save -28.1% / -23.2% | -14.5% / -9.1% | 9391df5, reverted by 6344061 |
+| 40 | DEFLATE: lighter Balanced hash chain (depth 6, lazy 8, nice 64, insert 16) | 4 | kept (total size +1.11%, worst >100 KiB +5.67%) | read -1.5% / +0.1% | save -22.9% / -18.8% (enc -23.9% / -21.5%) | -14.3% / -6.1% | 635a14b |
+| 41 | DEFLATE: repeat-offset probe (`last_dist`) before hash-chain walk | 4 | undone (slower) | read -0.2% / +4.4% | save +5.4% / +1.8% (enc +5.2% / +2.9%) | +3.2% / +2.5% | d1cd681, reverted by 7276bcc |
+| 42 | PNG filter: fixed `Up` filter on non-scored RGB rows | 4 | undone (breaks size rule: ui_tab_picker x2 +11.26%) | read -5.9% / -0.5% | save -7.6% / +2.1% | -5.3% / +1.8% | 0019d4c, reverted by 006418b |
+| 43 | DEFLATE: content-change block splitting (`BlockSplitStats`) | 4 | undone (slower; -0.16% size) | read +1.8% / +0.2% | save +5.1% / +0.5% (enc +5.9% / +2.6%) | +3.2% / -0.2% | 635e162, reverted by c4cabc1 |
+| 44 | DEFLATE: 4-way inline-bucket hash-table matchfinder (`ht_matchfinder`) | 4 | undone (marginal; failed Balanced<=Fast test) | read +3.1% / -1.4% | save -2.4% / -3.7% (enc -2.9% / -5.3%) | -1.6% / -1.0% | e140614, reverted by da4b26d |
+| 45 | PNG decode: try `image.png.try_fast_inflate` before `inflate_into_exact` | 4 | undone (no measurable effect on benchmark suite) | read +8.0% / +2.3% | save +0.3% / +0.6% | +1.9% / +0.8% | 0237f97, reverted by d0cf1ea |
+| 46 | PNG decode: parallel 2-pass RGB8 unfilter across `None`/`Sub` restart rows | 4 | kept (byte-identical) | read +1.7% / -21.0% | save +2.1% / -2.7% | +1.4% / -6.1% | d5bff7e |
+| 47 | PNG decode: SIMD 4-row mixed Up/Paeth wavefront and `i16x8` single-row Paeth/Avg | 4 | kept (byte-identical) | read -6.5% / -5.3% | save -1.2% / -0.5% | -1.9% / -2.2% | 7692f24 |
+| 48 | PNG decode: single-pass IDAT spans + zero-copy streaming inflate for multi-IDAT stored PNGs | 4 | kept (syn_many_idat_8k dec -55%, RSS -36 MiB) | read -3.1% / +7.0% (4610-IDAT -54.7% / -54.5%) | save -1.9% / -0.4% | -2.2% / +1.4% (4610-IDAT -5.0% / -10.3%) | 82bcd47 |
+| 49 | PNG encode: parallel per-stripe CRC-32 via GF(2) `crc32_combine` | 4 | undone (slower on 8T) | read -0.2% / +1.9% | save -0.7% / +5.9% (enc -0.9% / +7.7%) | -0.5% / +2.1% | 41e86f5, reverted by 5e2a495 |
+| 50 | PNG filter: sample filter scoring 1 in 16 rows instead of 1 in 8 | 4 | undone (no measurable effect) | read -0.8% / -3.2% | save -1.4% / +0.5% | -0.8% / -0.8% | 169d8e7, reverted by d9bcc27 |
+| 51 | DEFLATE: increase Balanced block token limit 12,288 -> 24,576 | 4 | undone (no measurable effect; -417 KiB) | read -0.1% / +5.6% | save -0.4% / -1.9% | -0.8% / -2.0% | 44252a4, reverted by d8be36e |
+| 52 | PNG decode: try `image.png.try_fast_zlib_inflate` before `inflate_into_exact` | 4 | undone (slower) | read +18.7% / +25.4% | save -2.4% / -0.4% | -0.1% / +4.1% | a6335ef, reverted by e78c4f0 |
+| 53 | DEFLATE: skip `htbl3` updates on interior match positions and lazy steps | 4 | undone (slower and larger) | read +0.7% / -1.4% | save +2.4% / +5.0% (enc +2.1% / +4.3%) | +1.2% / +0.8% | 7ee7064, reverted by 392917b |
+| 54 | DEFLATE: tighten Balanced hash chain to (depth 3, lazy 5, nice 48, insert 12) | 4 | undone (failed Balanced<=Fast unit test; +9.88% worst >100 KiB) | read +1.5% / +6.6% | save -10.9% / -9.9% (enc -11.8% / -12.0%) | -5.4% / -0.4% | 884dc72, reverted by 5067e86 |
+| 55 | DEFLATE: tighten Balanced hash chain to (depth 4, lazy 6, nice 64, insert 16) | 4 | undone (failed Balanced<=Fast unit test; +9.84% worst >100 KiB) | read -0.6% / +0.4% | save -6.7% / -5.1% (enc -6.4% / -6.0%) | -4.1% / -1.3% | dae899d, reverted by f5097ce |
 
 Not listed as techniques: `1d7eca9` (benchmark harness script, no code change), the
 opaque alpha-lane correctness fix `aeac83d`, and the round-2 documentation commits
@@ -733,3 +756,306 @@ commands, 38 file reads, 27 file changes, 1 file search) and no web search or fe
 its reads were the Blood skill, the research notes, the repo and the local Blood
 sources. The 3 web searches and the downloads of source files were all in DeepSeek
 V4.1 Flash Free's research thread.
+
+## Round 4: faster PNG reading and writing (branch opt-io, from 8c58d80)
+
+Target: PNG reading (`decode_ms`) and PNG writing/saving (`encode_ms + write_ms`), plus
+whole-command time (`wall_ms`). Scaling (`src/resample.blood`) was not touched, and
+decoded output pixels stayed 100% identical to `8c58d80` across all 457 outputs.
+
+**Fixed file-size rule (from `PLAN.md`):** over the 457 outputs that `8c58d80` writes in
+the 472 size-case run (total `253,635,069` bytes, 57 outputs > 100 KiB): (1) total bytes
+`<= 1.10x` baseline (`<= +10%`); (2) no single output > 100 KiB may be more than 10%
+larger than `8c58d80`. Every experiment was timed against its direct parent with
+`bench4.py` (7 alternating shuffled rounds after 1 warm-up; 9 rounds for the final
+cumulative run and idle A/A), and checked against all 457 outputs for pixel identity,
+byte identity, and the size rule. Raw data lives in `results/opt3/changes.csv` and
+`results/opt3/*.csv`.
+
+**A/A noise baselines on `8c58d80` (non-tiny 11-case sums):**
+- Initial A/A (7 rounds, load ~3.1–4.3, `results/opt3/aa_8c58d80.csv`):
+  1T: read `+1.62%`, encode `+3.00%`, write `+0.52%`, save `+2.91%`, wall `+1.57%`.
+  8T: read `-0.35%`, encode `+2.26%`, write `+4.66%`, save `+2.63%`, wall `-2.78%`.
+- Idle A/A (9 rounds, load ~1.2, `results/opt3/aa_idle_8c58d80.csv`):
+  1T: read `-0.67%`, encode `-0.19%`, write `-2.01%`, save `-0.26%`, wall `-0.26%`.
+  8T: read `-0.81%`, encode `+0.71%`, write `-1.53%`, save `+0.34%`, wall `+0.63%`.
+
+**Sub-stage profile of `8c58d80` (before any edits):**
+- Reading (`decode_ms`): `oversize_c4_components -2` (~49 ms) was ~65% inflate (~30–37 ms)
+  and **~34% unfilter (~15–19 ms)**; `diagram_sequence_dark` (~7 ms) was ~55% inflate and
+  **~44% unfilter (~3.0–3.7 ms)**; `syn_many_idat_8k -2` (4,610 IDAT chunks, 37.76 MiB)
+  spent **8.6 ms (25%)** copying IDAT chunks into a contiguous `spill` buffer.
+- Saving (`encode_ms + write_ms`): on large upscales (`diagram x4/x5`, `ui x4/x5`), LZ77
+  match finding was **72–87% of `encode_ms`**, row filtering 4–15%, Huffman 7–10%,
+  Adler-32 1–2.5%, and `assemble_png` 1–7%.
+
+### 37. Static (fixed) Huffman blocks as a third block choice (`3583157`, reverted by `5af3ccb`) - undone, no measurable effect
+
+- **What it does**: adds RFC 1951 fixed Huffman (`BTYPE=01`) with precomputed const code
+  tables as a third block choice beside dynamic Huffman and stored in `emit_dynamic_block`,
+  picking whichever has the lowest exact bit cost.
+- **Source**: [libdeflate `deflate_flush_block`](https://github.com/ebiggers/libdeflate/blob/master/lib/deflate_compress.c).
+- **Effect** (11-case sums vs `8c58d80`, 7 rounds):
+  - 1T: read `147.36 -> 144.23` (`-2.13%`), enc `827.97 -> 842.36` (`+1.74%`), wr `30.60 -> 32.55` (`+6.36%`), save `858.57 -> 874.91` (`+1.90%`), wall `1552.53 -> 1601.57` (`+3.16%`).
+  - 8T: read `147.08 -> 156.84` (`+6.64%`), enc `254.03 -> 251.09` (`-1.16%`), wr `30.80 -> 33.26` (`+8.00%`), save `284.83 -> 284.35` (`-0.17%`), wall `796.06 -> 799.38` (`+0.42%`).
+- **File size**: 457/457 outputs **byte-identical** (`+0.000%`, worst any `+0.00%`, worst >100 KiB `+0.00%`; 13-case `+0.00%`). `pngenc` only handles `>= 32 KiB` rasters with 12,288-token filtered PNG blocks, where skewed zero/delta distributions always favour dynamic Huffman (or stored for pure noise) over fixed codes.
+- **Verdict**: undone (no measurable effect, 0 bytes saved).
+
+### 38. Make existing `Fast` mode the default (`93653c5`, reverted by `29fd0f2`) - undone, breaks file-size rule
+
+- **What it does**: switches the default `CompressMode` in `src/main.blood` from `Balanced`
+  to the existing `Fast` 2-way `hash4` + 1-way `hash3` matcher.
+- **Source**: existing `Fast` preset in `src/pngenc.blood`.
+- **Effect** (11-case sums vs `5af3ccb`, 7 rounds):
+  - 1T: read `142.45 -> 142.66` (`+0.15%`), enc `866.41 -> 522.63` (`-39.68%`), wr `26.43 -> 26.77` (`+1.27%`), save `892.85 -> 549.40` (`-38.47%`), wall `1593.36 -> 1260.52` (`-20.89%`).
+  - 8T: read `144.58 -> 148.77` (`+2.90%`), enc `242.09 -> 162.90` (`-32.71%`), wr `26.91 -> 27.94` (`+3.85%`), save `269.00 -> 190.84` (`-29.06%`), wall `753.15 -> 694.54` (`-7.78%`).
+- **File size**: total `253,635,069 -> 259,905,021` (`+2.472%`), worst any `syn_greya16 x5` (`+123.35%`), **worst >100 KiB `real/grey_chord_labels.png x5` (`279,889 -> 327,487`, `+17.01%`)**; **10 files >100 KiB exceed +10%** (including `ui_tab_picker x3/x4`, `ui_player_screenshot x4/x5`, `grey_chart_ocr x2/x3/x4`). 13-case bytes `+8.56%`.
+- **Verdict**: undone (breaks fixed size rule #2).
+
+### 39. Shallow hash chain: depth 4, lazy 6, nice 32, insert 6, no interior `htbl3` (`9391df5`, reverted by `6344061`) - undone, breaks file-size rule
+
+- **What it does**: lowers `Balanced` LZ77 parameters from `(24, 16, 96, 32)` to
+  `(4, 6, 32, 6)` and stops updating `htbl3` inside `chain_insert4`.
+- **Source**: own idea (middle mode between `Balanced` and `Fast`).
+- **Effect** (11-case sums vs `29fd0f2`, 7 rounds):
+  - 1T: read `135.51 -> 138.75` (`+2.40%`), enc `791.18 -> 559.87` (`-29.24%`), wr `26.53 -> 27.96` (`+5.42%`), save `817.70 -> 587.84` (`-28.11%`), wall `1480.66 -> 1265.34` (`-14.54%`).
+  - 8T: read `139.60 -> 144.36` (`+3.41%`), enc `230.79 -> 166.83` (`-27.72%`), wr `28.51 -> 32.34` (`+13.46%`), save `259.30 -> 199.17` (`-23.19%`), wall `728.01 -> 661.60` (`-9.12%`).
+- **File size**: total `253,635,069 -> 259,753,344` (`+2.412%`), worst any `syn_rgb8_trns x4` (`+63.88%`), **worst >100 KiB `real/grey_chord_labels.png x5` (`+13.92%`)**; **8 files >100 KiB exceed +10%**. 13-case bytes `+6.81%`.
+- **Verdict**: undone (breaks fixed size rule #2; dropping `htbl3` interior inserts hurt 3-byte greyscale RGB8 matches).
+
+### 40. Lighter Balanced hash chain: depth 6, lazy 8, nice 64, insert 16 (`635a14b`) - kept
+
+- **What it does**: tunes the default `Balanced` LZ77 hash-chain parameters in
+  `deflate_chunk_chain_into` from `(max_depth=24, max_lazy=16, nice_len=96, max_insert=32)`
+  to `(6, 8, 64, 16)`, keeping `htbl3` interior match inserts so 3-byte matches on greyscale
+  and UI images stay strong.
+- **Source**: own idea (middle preset between `Balanced` and `Fast`).
+- **Effect** (11-case sums vs `6344061`, 7 rounds):
+  - 1T: read `151.41 -> 149.21` (`-1.45%`), enc `904.75 -> 688.26` (`-23.93%`), wr `27.96 -> 30.86` (`+10.38%`), save `932.71 -> 719.13` (`-22.90%`), wall `1666.81 -> 1428.10` (`-14.32%`).
+  - 8T: read `143.31 -> 143.39` (`+0.06%`), enc `252.62 -> 198.38` (`-21.47%`), wr `28.49 -> 29.88` (`+4.85%`), save `281.11 -> 228.25` (`-18.80%`), wall `741.44 -> 696.34` (`-6.08%`).
+- **File size**: **PASS with wide margin** — total `253,635,069 -> 256,451,839` (`+1.111%`),
+  worst any `syn_rgb8_trns x4` (`+46.43%`), worst >100 KiB `real/grey_chord_labels.png x5`
+  (`279,889 -> 295,762`, `+5.67%`), **0 files >100 KiB over +10%**. 13-case bytes `+3.12%`
+  (`14,628,438 -> 15,084,453`). 0/457 pixel diffs; 272/457 byte-identical to `8c58d80`;
+  1T==8T byte-identical.
+- **Verdict**: kept (big saving win on both 1T and 8T, passes all tests and size rule).
+
+### 41. Repeat-offset probe (`last_dist`) before hash-chain walk (`d1cd681`, reverted by `7276bcc`) - undone, slower
+
+- **What it does**: remembers the distance of the last emitted match (`last_dist`) and
+  checks `data[at - last_dist]` before walking the hash chain, short-circuiting matches
+  `>= max_lazy` or seeding `chain_find_match4`.
+- **Source**: [zune-image `FastMatchFinder` `rep1`](https://github.com/etemesi254/zune-image).
+- **Effect** (11-case sums vs `635a14b`, 7 rounds):
+  - 1T: read `144.31 -> 144.01` (`-0.20%`), enc `648.42 -> 682.21` (`+5.21%`), wr `29.47 -> 32.18` (`+9.18%`), save `677.89 -> 714.39` (`+5.38%`), wall `1377.80 -> 1422.34` (`+3.23%`).
+  - 8T: read `148.42 -> 155.01` (`+4.44%`), enc `198.79 -> 204.60` (`+2.93%`), wr `29.48 -> 27.72` (`-5.97%`), save `228.27 -> 232.32` (`+1.78%`), wall `702.03 -> 719.58` (`+2.50%`).
+- **File size**: slightly smaller (`+1.111% -> +1.096%` total, 13-case `-0.06%`).
+- **Verdict**: undone (extra per-position probe/branch costs more than the shallow depth-6 hash chain saves).
+
+### 42. Fixed `Up` filter on non-scored RGB rows (`0019d4c`, reverted by `006418b`) - undone, breaks file-size rule
+
+- **What it does**: on the 7 of 8 RGB rows that are not scored by `filter_row_hint`,
+  applies fixed `Up` (filter 2, pure `u8x32` `cur - up`) instead of reusing the sampled
+  `hint` filter.
+- **Source**: [fpng](https://github.com/richgel999/fpng) and [image-rs/png `Compression::Fastest`](https://github.com/image-rs/image-png).
+- **Effect** (11-case sums vs `7276bcc`, 7 rounds):
+  - 1T: read `153.77 -> 144.63` (`-5.94%`), enc `657.07 -> 605.99` (`-7.77%`), wr `29.34 -> 28.57` (`-2.62%`), save `686.41 -> 634.57` (`-7.55%`), wall `1387.89 -> 1314.03` (`-5.32%`).
+  - 8T: read `143.65 -> 143.00` (`-0.46%`), enc `188.54 -> 192.68` (`+2.20%`), wr `27.62 -> 28.01` (`+1.39%`), save `216.17 -> 220.69` (`+2.09%`), wall `671.15 -> 683.20` (`+1.79%`).
+- **File size**: total `253,635,069 -> 264,887,344` (`+4.436%`), **worst >100 KiB `real/ui_tab_picker.png x2` (`486,547 -> 541,325`, `+11.26%`)**, 1 file >100 KiB over +10%. 13-case bytes `+3.62%` over parent.
+- **Verdict**: undone (breaks fixed size rule #2 and did not help 8T save).
+
+### 43. Content-change block splitting (`635e162`, reverted by `c4cabc1`) - undone, slower
+
+- **What it does**: replaces fixed 12,288-token block splits with libdeflate/zune's
+  10-bucket literal/match observation heuristic (`BlockSplitStats`, checked every 512
+  tokens, minimum 5,000 bytes, hard cap 32,768 tokens).
+- **Source**: [libdeflate](https://github.com/ebiggers/libdeflate) and [zune-image `zune_block.rs`](https://github.com/etemesi254/zune-image).
+- **Effect** (11-case sums vs `006418b`, 7 rounds):
+  - 1T: read `137.64 -> 140.07` (`+1.77%`), enc `632.82 -> 669.85` (`+5.85%`), wr `33.72 -> 30.94` (`-8.23%`), save `666.54 -> 700.80` (`+5.14%`), wall `1338.75 -> 1382.05` (`+3.23%`).
+  - 8T: read `133.63 -> 133.94` (`+0.23%`), enc `181.03 -> 185.73` (`+2.59%`), wr `34.98 -> 31.28` (`-10.59%`), save `216.02 -> 217.01` (`+0.46%`), wall `656.30 -> 655.21` (`-0.17%`).
+- **File size**: saved `-412 KiB` (`+1.111% -> +0.948%` total; worst >100 KiB `+5.63%`; 13-case `-0.26%`).
+- **Verdict**: undone (per-token observation counting regressed encode speed).
+
+### 44. 4-way inline-bucket hash-table matchfinder (`e140614`, reverted by `da4b26d`) - undone, marginal / unit test fail
+
+- **What it does**: replaces the separate `prev` hash-chain ring with an 8,192 x 4-way
+  inline-bucket hash table (all 4 candidates in one 16-byte slice, 64 KiB less scratch RAM)
+  plus full-window `hash3` and 1-step lazy matching.
+- **Source**: [libdeflate `ht_matchfinder.h`](https://github.com/ebiggers/libdeflate/blob/master/lib/ht_matchfinder.h).
+- **Effect** (11-case sums vs `c4cabc1`, 7 rounds):
+  - 1T: read `126.31 -> 130.23` (`+3.10%`), enc `602.10 -> 584.95` (`-2.85%`), wr `30.23 -> 32.54` (`+7.62%`), save `632.34 -> 617.49` (`-2.35%`), wall `1262.68 -> 1242.73` (`-1.58%`).
+  - 8T: read `130.27 -> 128.46` (`-1.39%`), enc `130.25 -> 123.40` (`-5.26%`), wr `31.30 -> 32.17` (`+2.79%`), save `161.55 -> 155.57` (`-3.70%`), wall `564.37 -> 558.65` (`-1.01%`).
+- **File size**: total `+1.605%` (`+0.49%` vs parent), worst >100 KiB `+6.50%`, 13-case `+0.91%`. Failed existing `Balanced <= Fast` unit test on synthetic periodic data (`3953 > 3913`).
+- **Verdict**: undone (small speed gain near noise, larger files, failed unit test).
+
+### 45. Try `image.png.try_fast_inflate` before `std.compress.deflate.inflate_into_exact` (`0237f97`, reverted by `d0cf1ea`) - undone, no measurable effect
+
+- **What it does**: calls Blood's `image.png.try_fast_inflate` (12-bit SoA literal-only /
+  stored inflater) before `std.compress.deflate.inflate_into_exact` in `pngdec.decode_fast`,
+  falling back when it returns `.None`.
+- **Source**: Blood `pkg/image/png/zlib.blood` (https://github.com/anomalyco/blood).
+- **Effect** (11-case sums vs `da4b26d`, 7 rounds):
+  - 1T: read `140.74 -> 152.02` (`+8.01%`, noise spike on oversize -5), save `669.85 -> 671.99` (`+0.32%`), wall `1349.41 -> 1375.39` (`+1.93%`).
+  - 8T: read `142.94 -> 146.18` (`+2.26%`), save `161.81 -> 162.72` (`+0.56%`), wall `588.53 -> 593.29` (`+0.81%`).
+  - Extra check on `syn_many_idat_8k -2` (`0x78 0x01` stored blocks): `decode_ms` `35.3 -> 32.0 ms`.
+- **File size**: unchanged (byte-identical to parent).
+- **Verdict**: undone (none of the 13 benchmark PNGs use `0x78 0x01` literal-only streams, so it always returns `.None`).
+
+### 46. Parallel 2-pass RGB8 unfilter across `None`/`Sub` restart rows (`d5bff7e`) - kept
+
+- **What it does**: PNG rows with filter `0` (`None`) or `1` (`Sub`) do not depend on the
+  row above. For RGB8 rasters `>= 1.5 MiB`, Pass 0 validates all filter bytes and finds
+  each chunk's first `None`/`Sub` row; Pass 1 unfilters each chunk's independent suffix
+  `[first_indep .. c_rows)` in parallel via `std.tasks.par_for_chunks_mut`; Pass 2
+  snapshots the ready last row of each preceding chunk (~62 KiB) and unfilters all ready
+  chunk prefixes `[0 .. first_indep)` in parallel too (with sequential fallback for any
+  chunk whose predecessor lacked a `None`/`Sub` row). Zero `unsafe`, bit-identical to 1T.
+- **Source**: own idea (from sub-stage profiling showing unfilter was 34–44% of `decode_ms`).
+- **Effect** (11-case sums vs `d0cf1ea`, 7 rounds):
+  - 1T: read `126.27 -> 128.44` (`+1.73%`), save `625.26 -> 638.49` (`+2.12%`), wall `1240.05 -> 1256.94` (`+1.36%`).
+  - 8T: **read `129.00 -> 101.94` (`-20.98%`)**, save `160.21 -> 155.89` (`-2.70%`), **wall `561.44 -> 527.21` (`-6.10%`)**.
+  - Per-case 8T read: `oversize -2` `44.46 -> 34.39 ms` (`-23%`, wall `-15%`), `oversize -5` `44.95 -> 35.65 ms` (`-21%`, wall `-11%`), `diagram` `-14%` to `-35%`.
+- **File size**: unchanged (457/457 byte-identical to parent, 1T==8T byte-identical). Peak RSS `+0.5–0.7 MiB` on `oversize` (62 KiB boundary snapshot + worker stack).
+- **Verdict**: kept (large, clean 8T read and wall-time win).
+
+### 47. SIMD 4-row mixed Up/Paeth wavefront and `i16x8` single-row Paeth/Avg unfilters (`7692f24`) - kept
+
+- **What it does**: real PNGs have isolated `Sub`/`Average` rows that break 8-row wavefronts,
+  previously dropping 74–141 Paeth rows and 70 Average rows per image down to byte-by-byte
+  scalar code. Adds a 4-row `u8x16` mixed Up/Paeth diagonal wavefront (`wave4_rgb_up_paeth`),
+  dispatches pure 8/4-row Paeth/Avg runs to `image.png_wave8_rgb` / `image.png_wave4_rgb`,
+  adds 4-pixel `i16x8` SIMD single-row Paeth/Average helpers (`unfilter_paeth3_simd` /
+  `unfilter_avg3_simd`), and streamlines `wave8_rgb_up_paeth`'s loop bounds.
+- **Source**: Blood `pkg/image/png/{unfilter,wave}.blood` (https://github.com/anomalyco/blood) + own idea.
+- **Effect** (11-case sums vs `d5bff7e`, 7 rounds):
+  - 1T: **read `130.74 -> 122.31` (`-6.45%`)**, save `618.86 -> 611.51` (`-1.19%`), wall `1239.53 -> 1216.63` (`-1.85%`).
+  - 8T: **read `103.59 -> 98.15` (`-5.26%`)**, save `151.21 -> 150.50` (`-0.48%`), wall `519.44 -> 508.10` (`-2.18%`).
+  - Per-case read: `ui_tab_picker` `-7%` to `-26%`, `diagram x5` `-21%` 1T / `-6%` 8T, `oversize -2/-5` `-4%` to `-7%`.
+- **File size**: unchanged (457/457 byte-identical to parent, 1T==8T byte-identical). Peak RSS unchanged.
+- **Verdict**: kept (consistent read win on both 1T and 8T).
+
+### 48. Single-pass IDAT spans and zero-copy streaming inflate for multi-IDAT stored PNGs (`82bcd47`) - kept
+
+- **What it does**: collects IDAT `(offset, len)` spans in one pass during chunk validation
+  (removing the third chunk scan) and streams stored-block RFC 1950 zlib streams directly
+  across multiple IDAT chunks into `raw` without allocating or copying a contiguous `spill`
+  buffer (verifying zlib header, `NLEN`, exact `expected` length, no trailing bytes, and
+  Adler-32; falling back cleanly to `spill` + `inflate_into_exact` on any compressed block).
+- **Source**: own idea (Candidate #7: avoid IDAT gather copy for multi-IDAT files).
+- **Effect** (7 rounds vs `7692f24`):
+  - **4,610-IDAT `syn_many_idat_8k.png -2`** (37.76 MiB stored): 1T read `41.06 -> 18.59 ms`
+    (`-54.7%`), wall `456.8 -> 434.0 ms` (`-5.0%`), **peak RSS `110.9 -> 74.9 MiB` (`-36.0 MiB`)**;
+    8T read `44.26 -> 20.14 ms` (`-54.5%`), wall `202.7 -> 181.9 ms` (`-10.3%`), **peak RSS `111.0 -> 76.0 MiB` (`-35.0 MiB`)**.
+  - 13 compressed benchmark cases: 1T read `126.60 -> 122.63` (`-3.14%`), wall `-2.17%`; 8T read `101.82 -> 108.90` (`+6.95%`, single noise blip on oversize -5), wall `+1.39%`.
+- **File size**: unchanged (457/457 byte-identical to parent). Added 5 malformed/truncated multi-IDAT tests.
+- **Verdict**: kept (halves decode time and cuts 36 MiB peak RAM on multi-IDAT stored PNGs with zero downside on compressed PNGs).
+
+### 49. Parallel per-stripe CRC-32 combined via GF(2) `crc32_combine` (`41e86f5`, reverted by `5e2a495`) - undone, slower on 8T
+
+- **What it does**: computes each stripe's IEEE 802.3 CRC-32 inside the parallel worker
+  and combines them in `assemble_png` via GF(2) matrix squaring instead of running
+  single-threaded `std.hash.crc32_from` over the assembled IDAT.
+- **Source**: own idea (zlib `crc32_combine` technique).
+- **Effect** (11-case sums vs `82bcd47`, 7 rounds):
+  - 1T: read `123.37 -> 123.13` (`-0.20%`), enc `635.62 -> 630.12` (`-0.87%`), wr `28.75 -> 29.69` (`+3.26%`), save `664.37 -> 659.81` (`-0.69%`), wall `1300.28 -> 1293.67` (`-0.51%`).
+  - 8T: read `104.22 -> 106.21` (`+1.91%`), enc `126.53 -> 136.24` (`+7.68%`), wr `30.67 -> 30.19` (`-1.57%`), save `157.20 -> 166.43` (`+5.87%`), wall `536.21 -> 547.45` (`+2.10%`).
+- **File size**: unchanged (byte-identical).
+- **Verdict**: undone (Blood's single-pass PCLMULQDQ `crc32_from` is ~0.3 ms on 4.7 MiB, cheaper than 16x scalar GF(2) matrix squarings + per-stripe passes).
+
+### 50. Sample PNG row filter scoring 1 in 16 rows instead of 1 in 8 (`169d8e7`, reverted by `d9bcc27`) - undone, no measurable effect
+
+- **What it does**: changes stride-sampled row filter scoring from `(dy & 7) == 0` to
+  `(dy & 15) == 0`, keeping adaptive `hint` reuse on non-scored rows.
+- **Source**: own idea.
+- **Effect** (11-case sums vs `5e2a495`, 7 rounds):
+  - 1T: read `-0.84%`, enc `579.34 -> 572.27` (`-1.22%`), save `610.95 -> 602.22` (`-1.43%`), wall `-0.79%`.
+  - 8T: read `-3.24%`, enc `116.95 -> 116.42` (`-0.45%`), save `145.31 -> 146.09` (`+0.54%`), wall `-0.84%`.
+- **File size**: nearly unchanged (`+1.111% -> +1.119%` total, worst >100 KiB `+5.61%`, 13-case `+0.06%`).
+- **Verdict**: undone (within A/A noise; scoring 1 in 8 rows is already a tiny share of `encode_ms`).
+
+### 51. Increase Balanced block token limit 12,288 -> 24,576 (`44252a4`, reverted by `d8be36e`) - undone, no measurable effect
+
+- **What it does**: doubles `CHAIN_BLOCK_TOKENS` from `12,288` to `24,576` (inside the
+  existing `32,776`-token buffer) to halve Huffman tree builds and dynamic headers.
+- **Source**: own idea (libdeflate larger fast-level blocks).
+- **Effect** (11-case sums vs `d9bcc27`, 7 rounds):
+  - 1T: read `-0.05%`, enc `569.75 -> 566.42` (`-0.58%`), save `599.85 -> 597.69` (`-0.36%`), wall `-0.81%`.
+  - 8T: read `+5.59%`, enc `117.79 -> 114.27` (`-2.99%`), save `146.00 -> 143.28` (`-1.86%`), wall `-2.03%`.
+- **File size**: saved `-417 KiB` (`+1.111% -> +0.946%` total, worst >100 KiB `+5.64%`, 13-case `+0.21%`).
+- **Verdict**: undone (speed change within A/A noise).
+
+### 52. Try `image.png.try_fast_zlib_inflate` before `inflate_into_exact` (`a6335ef`, reverted by `e78c4f0`) - undone, slower
+
+- **What it does**: calls Blood `pkg/image`'s general 11-bit multi-symbol zlib inflater
+  (`image.png.try_fast_zlib_inflate`) before `std.compress.deflate.inflate_into_exact`.
+- **Source**: Blood `pkg/image/png/zlib/inflate.blood` (https://github.com/anomalyco/blood).
+- **Effect** (11-case sums vs `d8be36e`, 7 rounds):
+  - 1T: **read `121.97 -> 144.80` (`+18.71%`)**, save `620.96 -> 606.11` (`-2.39%`), wall `-0.09%`.
+  - 8T: **read `99.73 -> 125.02` (`+25.36%`)**, save `145.84 -> 145.20` (`-0.44%`), wall `501.20 -> 521.89` (`+4.13%`).
+- **File size**: unchanged (byte-identical).
+- **Verdict**: undone (`std.compress.deflate.inflate_into_exact`'s 12-bit/10-bit fused-step AVX2 loop with 64-byte copies and incremental Adler-32 is substantially faster on every image).
+
+### 53. Skip `htbl3` updates on interior match positions and lazy steps (`7ee7064`, reverted by `392917b`) - undone, slower and larger
+
+- **What it does**: removes `htbl3` writes inside `chain_insert4` and skips `htbl3`
+  reads/writes during lazy steps (`prev_len > 0`).
+- **Source**: own idea.
+- **Effect** (11-case sums vs `e78c4f0`, 7 rounds):
+  - 1T: read `+0.69%`, enc `570.01 -> 582.01` (`+2.11%`), save `598.14 -> 612.31` (`+2.37%`), wall `+1.17%`.
+  - 8T: read `-1.43%`, enc `117.58 -> 122.66` (`+4.32%`), save `145.27 -> 152.48` (`+4.96%`), wall `+0.84%`.
+- **File size**: larger (`+1.111% -> +1.278%` total, worst >100 KiB `+5.90%`, 13-case `+0.72%`).
+- **Verdict**: undone (missing 3-byte matches emitted more literal tokens and cost more time than the hash writes saved).
+
+### 54. Tighten Balanced hash chain to depth 3, lazy 5, nice 48, insert 12 (`884dc72`, reverted by `5067e86`) - undone, failed unit test
+
+- **What it does**: tightens `Balanced` LZ77 parameters from `(6, 8, 64, 16)` to `(3, 5, 48, 12)`.
+- **Source**: own idea (middle preset tuning).
+- **Effect** (11-case sums vs `392917b`, 7 rounds):
+  - 1T: read `+1.49%`, enc `628.62 -> 554.33` (`-11.82%`), save `657.35 -> 586.03` (`-10.85%`), wall `1294.24 -> 1224.38` (`-5.40%`).
+  - 8T: read `+6.63%`, enc `130.92 -> 115.19` (`-12.02%`), save `160.24 -> 144.37` (`-9.91%`), wall `-0.43%`.
+- **File size**: total `+2.105%`, worst >100 KiB `real/ui_player_screenshot.png x5` (`+9.88%`, only 0.12% margin), 13-case `+2.92%`. Failed existing `Balanced <= Fast` unit test (`5106 > 3913`).
+- **Verdict**: undone (failed existing unit test and razor-thin size margin).
+
+### 55. Tighten Balanced hash chain to depth 4, lazy 6, nice 64, insert 16 (`dae899d`, reverted by `f5097ce`) - undone, failed unit test
+
+- **What it does**: tightens `Balanced` LZ77 depth and lazy limit from `(6, 8, 64, 16)` to `(4, 6, 64, 16)`.
+- **Source**: own idea (middle preset tuning).
+- **Effect** (11-case sums vs `5067e86`, 7 rounds):
+  - 1T: read `-0.62%`, enc `586.41 -> 548.79` (`-6.42%`), save `616.49 -> 575.38` (`-6.67%`), wall `1224.90 -> 1174.14` (`-4.14%`).
+  - 8T: read `+0.40%`, enc `116.55 -> 109.55` (`-6.01%`), save `145.17 -> 137.83` (`-5.06%`), wall `501.53 -> 494.86` (`-1.33%`).
+- **File size**: total `+1.584%`, worst >100 KiB `real/grey_chord_labels.png x5` (`+9.84%`), 13-case `+1.34%`. Failed existing `Balanced <= Fast` unit test (`4213 > 3913`).
+- **Verdict**: undone (failed existing unit test and razor-thin size margin).
+
+Not listed as a speed technique: `d5a7989` (unit tests for mixed stored+compressed multi-IDAT fallback and varied PNG types: palette, grey, grey+alpha, RGBA, 16-bit, tRNS, Adam7; no expected speed effect).
+
+### Cumulative Round 4 result: `8c58d80` vs final (`d5a7989`, 9 alternating rounds on idle machine)
+
+Four kept speed commits: `635a14b` (lighter Balanced LZ77), `d5bff7e` (parallel 2-pass RGB8 unfilter), `7692f24` (SIMD 4-row wavefront + `i16x8` Paeth/Avg fallbacks), and `82bcd47` (single-pass IDAT spans + zero-copy multi-IDAT stored inflate). Idle A/A noise in the same session: `< 0.8%` on read/save/wall (`results/opt3/aa_idle_8c58d80.csv`).
+
+| Stage (11 non-tiny cases sum, ms) | 1T `8c58d80` | 1T final | 1T change | 8T `8c58d80` | 8T final | 8T change |
+|---|---:|---:|---:|---:|---:|---:|
+| Read (`decode_ms`) | 124.05 | 121.70 | -1.89% | 125.57 | **94.94** | **-24.39%** |
+| Scale (`resample_ms`, untouched) | 288.32 | 287.83 | -0.17% | 61.89 | 59.90 | -3.23% |
+| Encode (`encode_ms`) | 733.41 | **563.38** | **-23.18%** | 145.09 | **117.79** | **-18.81%** |
+| Write (`write_ms`) | 27.84 | 28.25 | +1.49% | 25.73 | 29.27 | +13.78% |
+| Save (`encode_ms + write_ms`) | 761.25 | **591.64** | **-22.28%** | 170.82 | **147.06** | **-13.91%** |
+| **Whole command (`wall_ms`)** | **1357.77** | **1181.84** | **-12.96%** | **551.04** | **486.86** | **-11.65%** |
+
+Extra multi-IDAT 4,610-chunk case (`syn_many_idat_8k.png -2`, 7 alternating rounds):
+1T read `41.06 -> 18.59 ms` (`-54.7%`), wall `456.8 -> 434.0 ms` (`-5.0%`), RSS `110.9 -> 74.9 MiB`;
+8T read `44.26 -> 20.14 ms` (`-54.5%`), wall `202.7 -> 181.9 ms` (`-10.3%`), RSS `111.0 -> 76.0 MiB`.
+
+### Final Round 4 correctness check
+
+| Check | Result |
+|---|---|
+| `blood check`, `blood lint`, `blood test` | **70 of 70** tests pass (67 original + 3 new Round 4 test functions); 0 lint findings in `src/` |
+| 472 size cases (59 images x 8 factors) | **457 ok** with exact expected size, **15 refused** as expected, **0 failed** |
+| Bad-input cases (`scripts/invalid_inputs.sh`) | **38 cases, 0 failed** |
+| Pillow comparison (457 outputs, `ulimit -v 4000000`) | **427 pass, 30 fail** — exact same 30 known misses as `8c58d80` (worst max 3, worst mean 0.7750) |
+| Decoded pixels vs `8c58d80` (all 457 outputs) | **0/457 pixel diffs** (100% pixel-identical; `src/resample.blood` untouched) |
+| Byte-identical outputs vs `8c58d80` | 272/457 byte-identical (185 larger files recompressed by `635a14b`; commits `d5bff7e`, `7692f24`, `82bcd47` are 457/457 byte-identical to their parents) |
+| 1-thread vs 8-thread outputs (all 457 outputs) | **457/457 byte-identical** (0 diffs) |
+| File-size rule (457 outputs vs `8c58d80`) | **PASS**: total `253,635,069 -> 256,451,839` (**+1.111%** <= +10%), worst any `syn_rgb8_trns x4` (`+46.43%`), worst >100 KiB `real/grey_chord_labels.png x5` (`279,889 -> 295,762`, **+5.67%** <= +10%), **0 files >100 KiB over +10%**. Secondary 13-case benchmark total: `14,628,438 -> 15,084,453` (`+3.12%`) |
+| Peak memory | Within `0.2–0.7 MiB` on benchmark images (`oversize -2` 1T `56.3 -> 56.9` / 8T `69.3 -> 70.1 MiB`); `-36 MiB` on `syn_many_idat_8k` |
+| `unsafe` / checksums / bounds / atomic write | **0 `unsafe`** in `src/`; all CRCs, Adler-32s, bounds checks, and `Fs.write_atomic` intact |
