@@ -981,12 +981,11 @@ priv fn deflate_chunk_into(
             continue
         }
 
-        let w4 = std.bytes.load_u32_le(data, at)
         // Fast RLE check: if 4 bytes equal the preceding byte, extend distance-1 run with AVX2.
         if at > 0 {
             let prev_b = data[at - 1]
             let rep4 = prev_b.to_u32() * 0x0101_0101u32
-            if w4 == rep4 {
+            if std.bytes.load_u32_le(data, at) == rep4 {
                 let max_l = std.num.min<u64>(MAX_MATCH, n - at)
                 let rlen = rle_len_simd(data, at, prev_b, max_l)
                 let lc = LEN_CODE[rlen].to_u64()
@@ -994,7 +993,7 @@ priv fn deflate_chunk_into(
                 lit_freq[257 + lc] += 1u32
                 dist_freq[0] += 1u32
                 nt += 1
-                let slot0 = ((((w4 * HASH_MUL) >> 18u32).to_u64() & 16_383) * 2) & 32_766
+                let slot0 = (hash4(data, at) * 2) & 32_766
                 htbl[slot0 + 1] = htbl[slot0]
                 htbl[slot0] = (at + 1).to_u32()
                 at += rlen
@@ -1009,6 +1008,7 @@ priv fn deflate_chunk_into(
             }
         }
 
+        let w4 = std.bytes.load_u32_le(data, at)
         let slot = ((((w4 * HASH_MUL) >> 18u32).to_u64() & 16_383) * 2) & 32_766
         let p0 = htbl[slot].to_u64()
         let p1 = htbl[slot + 1].to_u64()
@@ -1030,13 +1030,10 @@ priv fn deflate_chunk_into(
                 best_dist = dist
             }
         }
-        if p1 > 0 && best_len < 32 && best_len < max_l {
+        if p1 > 0 && best_len < 32 {
             let cand = p1 - 1
             let dist = at - cand
-            if dist > 0 && dist <= WINDOW
-                && (best_len < 4 || std.bytes.load_u16_le(data, cand + best_len - 1) == std.bytes.load_u16_le(data, at + best_len - 1))
-                && std.bytes.load_u32_le(data, cand) == w4
-            {
+            if dist > 0 && dist <= WINDOW && std.bytes.load_u32_le(data, cand) == w4 {
                 let l1 = match_len_simd(data, at, cand, max_l)
                 if l1 > best_len {
                     best_len = l1
@@ -1060,30 +1057,25 @@ priv fn deflate_chunk_into(
             // 1-step lazy match check: if next position finds a longer match, emit 1 literal first.
             if best_len < 24 && at + 1 < safe_end {
                 let at1 = at + 1
-                let max_l2 = std.num.min<u64>(MAX_MATCH, n - at1)
-                if max_l2 >= best_len + 2 {
-                    let wn = std.bytes.load_u32_le(data, at1)
-                    let sn = ((((wn * HASH_MUL) >> 18u32).to_u64() & 16_383) * 2) & 32_766
-                    let q0 = htbl[sn].to_u64()
-                    if q0 > 0 {
-                        let cnd = q0 - 1
-                        let d2 = at1 - cnd
-                        if d2 > 0 && d2 <= WINDOW
-                            && std.bytes.load_u16_le(data, cnd + best_len) == std.bytes.load_u16_le(data, at1 + best_len)
-                            && std.bytes.load_u32_le(data, cnd) == wn
-                        {
-                            let l2 = match_len_simd(data, at1, cnd, max_l2)
-                            if l2 > best_len + 1 {
-                                let lb = data[at].to_u64()
-                                tbuf[nt] = lb.to_u32()
-                                lit_freq[lb] += 1u32
-                                nt += 1
-                                htbl[sn + 1] = q0.to_u32()
-                                htbl[sn] = (at1 + 1).to_u32()
-                                at = at1
-                                best_len = l2
-                                best_dist = d2
-                            }
+                let wn = std.bytes.load_u32_le(data, at1)
+                let sn = ((((wn * HASH_MUL) >> 18u32).to_u64() & 16_383) * 2) & 32_766
+                let q0 = htbl[sn].to_u64()
+                if q0 > 0 {
+                    let cnd = q0 - 1
+                    let d2 = at1 - cnd
+                    if d2 > 0 && d2 <= WINDOW && std.bytes.load_u32_le(data, cnd) == wn {
+                        let max_l2 = std.num.min<u64>(MAX_MATCH, n - at1)
+                        let l2 = match_len_simd(data, at1, cnd, max_l2)
+                        if l2 > best_len + 1 {
+                            let lb = data[at].to_u64()
+                            tbuf[nt] = lb.to_u32()
+                            lit_freq[lb] += 1u32
+                            nt += 1
+                            htbl[sn + 1] = q0.to_u32()
+                            htbl[sn] = (at1 + 1).to_u32()
+                            at = at1
+                            best_len = l2
+                            best_dist = d2
                         }
                     }
                 }
