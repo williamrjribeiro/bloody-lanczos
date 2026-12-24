@@ -7,3 +7,10 @@
 *.o
 *.obj
 /blood_lanczos
+/out/
+/bin/
+/testdata/real/big/
+/testdata/**/*_x[2-5].png
+/testdata/**/*_div[2-5].png
+/results/tmp/
+__pycache__/

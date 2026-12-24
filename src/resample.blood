@@ -1,0 +1,23 @@
+namespace blood_lanczos.resample
+
+/// Resizes straight-alpha RGBA8 `src` (w*h*4 bytes, row-major) to out_w x out_h with Lanczos3,
+/// premultiplied internally. Returns straight-alpha RGBA8, out_w*out_h*4 bytes.
+/// STUB: nearest-neighbour placeholder until the real core lands.
+pub fn resize_rgba(src: [u8], w: u32, h: u32, out_w: u32, out_h: u32) -> Vec<u8>
+    requires w > 0 && h > 0 && out_w > 0 && out_h > 0 && src.len() == w.to_u64() * h.to_u64() * 4
+{
+    let ow = out_w.to_u64()
+    let oh = out_h.to_u64()
+    let out = Vec.with_capacity<u8>(ow * oh * 4)
+    for y in 0..oh {
+        let sy = y * h.to_u64() / oh
+        for x in 0..ow {
+            let sx = x * w.to_u64() / ow
+            let at = (sy * w.to_u64() + sx) * 4
+            for c in 0..4u64 {
+                out.push(src[at + c])
+            }
+        }
+    }
+    out
+}
