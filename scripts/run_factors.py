@@ -5,7 +5,7 @@ usage: run_factors.py BIN IMAGE_DIR...      (dirs are not searched recursively)
 
 Checks per image+factor: exit code, stdout is exactly the expected output path, the output
 loads in Pillow with the expected size, the copy's sha256 is unchanged, no stray files appear.
-Expected refusals (exit 1, no output) are passes: output > 128 Mi pixels ("limit"), input >
+Expected refusals (exit 1, no output) are passes: output > 64 Mi (67,108,864) pixels ("limit"), input >
 32 Mi pixels, animated PNG. Writes results/sizes.{csv,md}; copies, outputs and manifest.json
 (used by compare_pillow.py) stay in results/tmp/work/. Exit 1 if anything fails.
 """
