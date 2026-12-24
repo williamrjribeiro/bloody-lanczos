@@ -97,6 +97,23 @@ priv fn lanczos3_taps(in_size: u64, out_size: u64) -> Taps
         for j in 0..n {
             weights[at + j] = (raw[j] * norm).to_f32()
         }
+        // Trim exact-zero leading/trailing f32 weights (does not change normalization).
+        let lead: u64 = 0
+        while lead + 1 < n && weights[at + lead] == 0.0f32 {
+            lead += 1
+        }
+        let end_n = n
+        while end_n > lead + 1 && weights[at + end_n - 1] == 0.0f32 {
+            end_n -= 1
+        }
+        let trimmed = end_n - lead
+        if lead > 0 {
+            for j in 0..trimmed {
+                weights[at + j] = weights[at + lead + j]
+            }
+            lo += lead
+        }
+        n = trimmed
         let po = pair_weights.len()
         pair_off.push(po)
         let j: u64 = 0
