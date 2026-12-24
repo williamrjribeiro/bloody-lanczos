@@ -1004,53 +1004,6 @@ priv fn vert_acc1_tile(r0: [f32], w0: f32, ng: u64, first: bool, mut acc: [f32])
     }
 }
 
-/// Fuses the final 6 pre-sliced vertical taps (`j + 6 == n`, `j > 0`) with `emit_8px_f32`,
-/// avoiding storing to `acc` and immediately reloading in `vert_emit_tile`.
-priv fn vert_acc6_emit_tile(
-    r0: [f32], r1: [f32], r2: [f32], r3: [f32], r4: [f32], r5: [f32],
-    w0: f32, w1: f32, w2: f32, w3: f32, w4: f32, w5: f32,
-    acc: [f32], ng: u64, opaque: bool, mut dst: [u8],
-) {
-    if ng == 0 || ng > r0.len() / 32 { return }
-    let lim = ng * 32
-    if r0.len() < lim || r1.len() < lim || r2.len() < lim || r3.len() < lim || r4.len() < lim || r5.len() < lim || acc.len() < lim || dst.len() < lim {
-        return
-    }
-    let s0 = r0[0..lim]; let s1 = r1[0..lim]; let s2 = r2[0..lim]
-    let s3 = r3[0..lim]; let s4 = r4[0..lim]; let s5 = r5[0..lim]
-    let a = acc[0..lim]
-    let v0 = std.simd.f32x8.splat(w0); let v1 = std.simd.f32x8.splat(w1); let v2 = std.simd.f32x8.splat(w2)
-    let v3 = std.simd.f32x8.splat(w3); let v4 = std.simd.f32x8.splat(w4); let v5 = std.simd.f32x8.splat(w5)
-    for g in 0..ng {
-        let k = g * 32
-        let a0 = std.simd.f32x8.fma(v0, std.simd.f32x8.load_slice(s0, k), std.simd.f32x8.load_slice(a, k))
-        let a1 = std.simd.f32x8.fma(v0, std.simd.f32x8.load_slice(s0, k + 8), std.simd.f32x8.load_slice(a, k + 8))
-        let a2 = std.simd.f32x8.fma(v0, std.simd.f32x8.load_slice(s0, k + 16), std.simd.f32x8.load_slice(a, k + 16))
-        let a3 = std.simd.f32x8.fma(v0, std.simd.f32x8.load_slice(s0, k + 24), std.simd.f32x8.load_slice(a, k + 24))
-        a0 = std.simd.f32x8.fma(v1, std.simd.f32x8.load_slice(s1, k), a0)
-        a1 = std.simd.f32x8.fma(v1, std.simd.f32x8.load_slice(s1, k + 8), a1)
-        a2 = std.simd.f32x8.fma(v1, std.simd.f32x8.load_slice(s1, k + 16), a2)
-        a3 = std.simd.f32x8.fma(v1, std.simd.f32x8.load_slice(s1, k + 24), a3)
-        a0 = std.simd.f32x8.fma(v2, std.simd.f32x8.load_slice(s2, k), a0)
-        a1 = std.simd.f32x8.fma(v2, std.simd.f32x8.load_slice(s2, k + 8), a1)
-        a2 = std.simd.f32x8.fma(v2, std.simd.f32x8.load_slice(s2, k + 16), a2)
-        a3 = std.simd.f32x8.fma(v2, std.simd.f32x8.load_slice(s2, k + 24), a3)
-        a0 = std.simd.f32x8.fma(v3, std.simd.f32x8.load_slice(s3, k), a0)
-        a1 = std.simd.f32x8.fma(v3, std.simd.f32x8.load_slice(s3, k + 8), a1)
-        a2 = std.simd.f32x8.fma(v3, std.simd.f32x8.load_slice(s3, k + 16), a2)
-        a3 = std.simd.f32x8.fma(v3, std.simd.f32x8.load_slice(s3, k + 24), a3)
-        a0 = std.simd.f32x8.fma(v4, std.simd.f32x8.load_slice(s4, k), a0)
-        a1 = std.simd.f32x8.fma(v4, std.simd.f32x8.load_slice(s4, k + 8), a1)
-        a2 = std.simd.f32x8.fma(v4, std.simd.f32x8.load_slice(s4, k + 16), a2)
-        a3 = std.simd.f32x8.fma(v4, std.simd.f32x8.load_slice(s4, k + 24), a3)
-        a0 = std.simd.f32x8.fma(v5, std.simd.f32x8.load_slice(s5, k), a0)
-        a1 = std.simd.f32x8.fma(v5, std.simd.f32x8.load_slice(s5, k + 8), a1)
-        a2 = std.simd.f32x8.fma(v5, std.simd.f32x8.load_slice(s5, k + 16), a2)
-        a3 = std.simd.f32x8.fma(v5, std.simd.f32x8.load_slice(s5, k + 24), a3)
-        emit_8px_f32(a0, a1, a2, a3, opaque, mut dst, k)
-    }
-}
-
 /// Emits `ng * 8` accumulated f32 pixels from `acc[0 .. ng * 32]` to `dst[0 .. ng * 32]`.
 priv fn vert_emit_tile(acc: [f32], ng: u64, opaque: bool, mut dst: [u8]) {
     if ng == 0 || ng > acc.len() / 32 { return }
@@ -1120,46 +1073,33 @@ priv fn vert_emit_row(
                 let k0 = g0 * 32
                 let tlen = ng * 32
                 let j: u64 = 0
-                let emitted = false
                 while j + 6 <= n {
                     let o0 = offs[j] + k0; let o1 = offs[j + 1] + k0; let o2 = offs[j + 2] + k0
                     let o3 = offs[j + 3] + k0; let o4 = offs[j + 4] + k0; let o5 = offs[j + 5] + k0
-                    if j > 0 && j + 6 == n {
-                        vert_acc6_emit_tile(
-                            rows[o0..o0 + tlen], rows[o1..o1 + tlen], rows[o2..o2 + tlen],
-                            rows[o3..o3 + tlen], rows[o4..o4 + tlen], rows[o5..o5 + tlen],
-                            w[wat + j], w[wat + j + 1], w[wat + j + 2], w[wat + j + 3], w[wat + j + 4], w[wat + j + 5],
-                            tile, ng, opaque, mut out_row[k0..k0 + tlen],
-                        )
-                        emitted = true
-                    } else {
-                        vert_acc6_tile(
-                            rows[o0..o0 + tlen], rows[o1..o1 + tlen], rows[o2..o2 + tlen],
-                            rows[o3..o3 + tlen], rows[o4..o4 + tlen], rows[o5..o5 + tlen],
-                            w[wat + j], w[wat + j + 1], w[wat + j + 2], w[wat + j + 3], w[wat + j + 4], w[wat + j + 5],
-                            ng, j == 0, mut tile,
-                        )
-                    }
+                    vert_acc6_tile(
+                        rows[o0..o0 + tlen], rows[o1..o1 + tlen], rows[o2..o2 + tlen],
+                        rows[o3..o3 + tlen], rows[o4..o4 + tlen], rows[o5..o5 + tlen],
+                        w[wat + j], w[wat + j + 1], w[wat + j + 2], w[wat + j + 3], w[wat + j + 4], w[wat + j + 5],
+                        ng, j == 0, mut tile,
+                    )
                     j += 6
                 }
-                if !emitted {
-                    if j + 4 <= n {
-                        let o0 = offs[j] + k0; let o1 = offs[j + 1] + k0
-                        let o2 = offs[j + 2] + k0; let o3 = offs[j + 3] + k0
-                        vert_acc4_tile(
-                            rows[o0..o0 + tlen], rows[o1..o1 + tlen], rows[o2..o2 + tlen], rows[o3..o3 + tlen],
-                            w[wat + j], w[wat + j + 1], w[wat + j + 2], w[wat + j + 3],
-                            ng, j == 0, mut tile,
-                        )
-                        j += 4
-                    }
-                    while j < n {
-                        let o0 = offs[j] + k0
-                        vert_acc1_tile(rows[o0..o0 + tlen], w[wat + j], ng, j == 0, mut tile)
-                        j += 1
-                    }
-                    vert_emit_tile(tile, ng, opaque, mut out_row[k0..k0 + tlen])
+                if j + 4 <= n {
+                    let o0 = offs[j] + k0; let o1 = offs[j + 1] + k0
+                    let o2 = offs[j + 2] + k0; let o3 = offs[j + 3] + k0
+                    vert_acc4_tile(
+                        rows[o0..o0 + tlen], rows[o1..o1 + tlen], rows[o2..o2 + tlen], rows[o3..o3 + tlen],
+                        w[wat + j], w[wat + j + 1], w[wat + j + 2], w[wat + j + 3],
+                        ng, j == 0, mut tile,
+                    )
+                    j += 4
                 }
+                while j < n {
+                    let o0 = offs[j] + k0
+                    vert_acc1_tile(rows[o0..o0 + tlen], w[wat + j], ng, j == 0, mut tile)
+                    j += 1
+                }
+                vert_emit_tile(tile, ng, opaque, mut out_row[k0..k0 + tlen])
                 g0 += ng
             }
         } else {
