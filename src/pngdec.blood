@@ -447,8 +447,11 @@ pub fn decode_fast(data: [u8], s: blood_lanczos.pngio.Scan) -> Decoded fails { b
                 }
             }
             let zbytes: [u8] = if idat_count == 1 { data[first_off..first_off + first_len] } else { spill.view_of() }
-            let raw = std.compress.deflate.inflate_into_exact(zbytes, expected, blood_lanczos.pngio.MAX_CHUNKS) catch {
-                _ => fail blood_lanczos.pngio.Error.Corrupt,
+            let raw = match image.png.try_fast_inflate(zbytes, expected, blood_lanczos.pngio.MAX_CHUNKS) {
+                .Some(r) => r,
+                .None => std.compress.deflate.inflate_into_exact(zbytes, expected, blood_lanczos.pngio.MAX_CHUNKS) catch {
+                    _ => fail blood_lanczos.pngio.Error.Corrupt,
+                },
             }
             let rslice = raw.view_of_mut()
             if !unfilter_rgb_inplace(mut rslice, w, h) {
