@@ -19,7 +19,14 @@ pub const MAX_OUTPUT_ROW_BYTES: u64 = 268_435_456
 /// Most chunks a source may have: one per 12 bytes (the smallest chunk) of the largest file.
 pub const MAX_CHUNKS: u64 = MAX_FILE_BYTES / 12
 
-/// What the chunk scan learned: the IHDR fields and the colour chunks to carry over.
+/// Byte range of one IDAT chunk's payload within the source PNG buffer.
+@derive(Copy)
+pub struct IdatSpan {
+    pub off: u64
+    pub len: u64
+}
+
+/// What the chunk scan learned: the IHDR fields, IDAT spans, and the colour chunks to carry over.
 pub struct Scan {
     pub w: u32
     pub h: u32
@@ -33,6 +40,14 @@ pub struct Scan {
     /// Complete `gAMA`, `cHRM`, `sRGB`, `iCCP` (colour sources only) and `cICP` chunks
     /// (length, type, data, CRC), in file order.
     pub colour_chunks: Vec<u8>
+    /// Payload `(off, len)` of every `IDAT` chunk encountered before `IEND`.
+    pub idat_spans: Vec<IdatSpan>
+    /// Sum of all `IDAT` payload lengths.
+    pub idat_total: u64 = 0
+    /// True when the direct RGB8 decoder may consume `idat_spans` directly (no unknown critical chunks).
+    pub direct_ok: bool = true
+    /// True if IDAT contiguity, PLTE/tRNS placement, or IEND length violated PNG rules.
+    pub chunk_order_corrupt: bool = false
 }
 
 /// Why a PNG could not be read, converted or written.
@@ -156,7 +171,7 @@ priv fn check_ihdr(d: [u8]) -> Scan fails { Error } {
     if !depth_ok(color, depth) { fail Error.BadHeader { why: "colour type $color with bit depth $depth" } }
     if d[10] != 0 || d[11] != 0 { fail Error.BadHeader { why: "unknown compression or filter method" } }
     if d[12] > 1 { fail Error.BadHeader { why: "unknown interlace method" } }
-    Scan { w, h, depth, color, interlace: d[12], end: 0, colour_chunks: [] }
+    Scan { w, h, depth, color, interlace: d[12], end: 0, colour_chunks: [], idat_spans: [] }
 }
 
 /// Walks the chunk list: checks the signature, every chunk's length, type and CRC, that IHDR
@@ -172,6 +187,11 @@ pub fn scan(data: [u8]) -> Scan fails { Error } {
     let palette: Option<u32> = .None
     let has_trns = false
     let colour: Vec<u8> = []
+    let idat_spans: Vec<IdatSpan> = []
+    let idat_total: u64 = 0
+    let ended_idat = false
+    let direct_ok = true
+    let chunk_order_corrupt = false
     let at: u64 = 8
     loop {
         if at + 8 > n { fail Error.Truncated { at } }
@@ -196,6 +216,21 @@ pub fn scan(data: [u8]) -> Scan fails { Error } {
             found = .Some(s)
         } else if t.eq(b"IHDR") {
             fail Error.BadHeader { why: "second IHDR chunk" }
+        } else if t.eq(b"IDAT") {
+            if ended_idat { chunk_order_corrupt = true }
+            idat_spans.push(IdatSpan { off: at + 8, len })
+            idat_total += len
+            if idat_total > 268_435_456 + 1_048_576 { chunk_order_corrupt = true }
+        } else if t.eq(b"IEND") {
+            if len != 0 { chunk_order_corrupt = true }
+        } else {
+            if !idat_spans.is_empty() { ended_idat = true }
+            if (t[0] & 0x20u8) == 0u8 && !t.eq(b"PLTE") {
+                direct_ok = false
+            }
+            if !idat_spans.is_empty() && (t.eq(b"PLTE") || t.eq(b"tRNS")) {
+                chunk_order_corrupt = true
+            }
         }
         if t.eq(b"acTL") { fail Error.Animated }
         if t.eq(b"PLTE") { palette = image.png_plte_entries(color, depth, len) }
@@ -208,7 +243,16 @@ pub fn scan(data: [u8]) -> Scan fails { Error } {
         at = end
     }
     let .Some(s) = found else { fail Error.BadHeader { why: "no IHDR" } }
-    Scan { has_trns, end: at + 12, colour_chunks: move colour, ..s }
+    Scan {
+        has_trns,
+        end: at + 12,
+        colour_chunks: move colour,
+        idat_spans: move idat_spans,
+        idat_total,
+        direct_ok,
+        chunk_order_corrupt,
+        ..s
+    }
 }
 
 /// The output fits what `image.png_encode` accepts, assuming RGBA8: at most
