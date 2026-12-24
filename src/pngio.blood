@@ -1,0 +1,222 @@
+/// PNG input and output: reading the source, a chunk scan that decides support and keeps
+/// colour metadata, decode and encode through `pkg/image`, and the atomic write.
+namespace blood_lanczos.pngio
+
+/// The eight-byte PNG signature.
+pub const SIGNATURE: [u8; 8] = b"\x89PNG\r\n\x1a\n"
+
+/// Largest source file read, in bytes (1 GiB).
+pub const MAX_FILE_BYTES: u64 = 1_073_741_824
+
+/// Largest output the program accepts, in pixels (128 Mi).
+pub const MAX_OUTPUT_PIXELS: u64 = 134_217_728
+
+/// What the chunk scan learned: the IHDR fields and the colour chunks to carry over.
+pub struct Scan {
+    pub w: u32
+    pub h: u32
+    pub depth: u8
+    pub color: u8
+    pub interlace: u8
+    /// Complete `gAMA`, `cHRM`, `sRGB`, `iCCP` and `cICP` chunks (length, type, data, CRC),
+    /// in file order.
+    pub colour_chunks: Vec<u8>
+}
+
+/// Why a PNG could not be read, converted or written.
+pub enum Error {
+    /// The source could not be read.
+    Read { path: str, kind: std.sys.IoKind }
+    /// The source is not a regular file, or is over `MAX_FILE_BYTES`.
+    NotRegular { path: str }
+    /// The first eight bytes are not the PNG signature.
+    NotPng
+    /// A chunk runs past the end of the file, or the file stops before `IEND`.
+    Truncated { at: u64 }
+    /// A chunk's stored CRC does not match its contents.
+    BadCrc { chunk: str }
+    /// A chunk length or type that no PNG can have.
+    BadChunk { at: u64 }
+    /// IHDR missing, not first, or with an illegal field.
+    BadHeader { why: str }
+    /// An animated PNG (`acTL` chunk).
+    Animated
+    /// The image data did not decode.
+    Corrupt
+    /// The decoder does not support this PNG.
+    Unsupported
+    /// The source has more pixels than the decoder allows.
+    InputTooLarge { w: u32, h: u32 }
+    /// The output would have more pixels than the program allows.
+    OutputTooLarge { w: u64, h: u64, limit: u64 }
+    /// The output PNG could not be encoded.
+    Encode
+    /// The output could not be written.
+    Write { path: str, kind: std.sys.IoKind }
+}
+
+/// What went wrong, as one line of text (no prefix, no newline).
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Read { path, kind } => "cannot read $path: ${io_reason(kind)}",
+        .NotRegular { path } => "cannot read $path: not a regular file, or larger than 1 GiB",
+        .NotPng => "not a PNG file (bad signature)",
+        .Truncated { at } => "corrupt PNG: file is truncated (at byte $at)",
+        .BadCrc { chunk } => "corrupt PNG: CRC mismatch in $chunk chunk",
+        .BadChunk { at } => "corrupt PNG: invalid chunk at byte $at",
+        .BadHeader { why } => "corrupt PNG: bad IHDR ($why)",
+        .Animated => "unsupported PNG: animated PNG (APNG, acTL chunk) is not supported",
+        .Corrupt => "corrupt PNG: image data could not be decoded",
+        .Unsupported => "unsupported PNG: the decoder does not support this image",
+        .InputTooLarge { w, h } => "input image ${w}x$h is too large to decode (limit ${image.DEFAULT_MAX_PIXELS} pixels)",
+        .OutputTooLarge { w, h, limit } => "output image ${w}x$h (${w * h} pixels) is over the limit of $limit pixels",
+        .Encode => "cannot encode the output PNG",
+        .Write { path, kind } => "cannot write $path: ${io_reason(kind)}",
+    }
+}
+
+/// True for errors about the source file's contents, whose message reads best after the
+/// source path.
+pub fn Error.about_input(e: Error) -> bool {
+    !(e is .Read { .. } | .NotRegular { .. } | .Write { .. } | .Encode)
+}
+
+priv fn io_reason(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "no such file",
+        .IsDir => "is a directory",
+        .Denied => "permission denied",
+        .NotDir => "a parent is not a directory",
+        k => k.message(),
+    }
+}
+
+/// Reads the source file (read-only, regular files only, at most `MAX_FILE_BYTES`).
+pub fn read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_FILE_BYTES) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .Invalid { fail Error.NotRegular { path: path.clone() } }
+            fail Error.Read { path: path.clone(), kind }
+        }
+    }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+/// Writes `bytes` to `path` atomically: a sibling temp file, then a rename. On failure the
+/// temp file is removed and nothing appears at `path`.
+pub fn write(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.write_atomic(path, bytes) catch {
+        std.sys.IoError { kind, .. } => fail Error.Write { path: path.clone(), kind },
+    }
+}
+
+priv fn be32(data: [u8], at: u64) -> u32 {
+    (data[at].to_u32() << 24) | (data[at + 1].to_u32() << 16) | (data[at + 2].to_u32() << 8) | data[at + 3].to_u32()
+}
+
+priv fn is_letter(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+
+priv fn is_colour_chunk(t: [u8]) -> bool {
+    t.eq(b"gAMA") || t.eq(b"cHRM") || t.eq(b"sRGB") || t.eq(b"iCCP") || t.eq(b"cICP")
+}
+
+priv fn depth_ok(color: u8, depth: u8) -> bool {
+    match color {
+        0 => depth == 1 || depth == 2 || depth == 4 || depth == 8 || depth == 16,
+        3 => depth == 1 || depth == 2 || depth == 4 || depth == 8,
+        2 | 4 | 6 => depth == 8 || depth == 16,
+        _ => false,
+    }
+}
+
+priv fn check_ihdr(d: [u8]) -> Scan fails { Error } {
+    let w = be32(d, 0)
+    let h = be32(d, 4)
+    if w == 0 || h == 0 { fail Error.BadHeader { why: "zero width or height" } }
+    if w > 0x7fff_ffff || h > 0x7fff_ffff { fail Error.BadHeader { why: "width or height over 2^31-1" } }
+    let depth = d[8]
+    let color = d[9]
+    if !depth_ok(color, depth) { fail Error.BadHeader { why: "colour type $color with bit depth $depth" } }
+    if d[10] != 0 || d[11] != 0 { fail Error.BadHeader { why: "unknown compression or filter method" } }
+    if d[12] > 1 { fail Error.BadHeader { why: "unknown interlace method" } }
+    Scan { w, h, depth, color, interlace: d[12], colour_chunks: [] }
+}
+
+/// Walks the chunk list: checks the signature, every chunk's length, type and CRC, that IHDR
+/// comes first and is legal, and that the file is not animated; keeps the colour chunks.
+pub fn scan(data: [u8]) -> Scan fails { Error } {
+    let n = data.len()
+    if n < 8 || !data[0..8].eq(SIGNATURE) { fail Error.NotPng }
+    let found: Option<Scan> = .None
+    let colour: Vec<u8> = []
+    let at: u64 = 8
+    loop {
+        if at + 8 > n { fail Error.Truncated { at } }
+        let len = be32(data, at).to_u64()
+        if len > 0x7fff_ffff { fail Error.BadChunk { at } }
+        let t: view [u8] = data[at + 4..at + 8]
+        if !(is_letter(t[0]) && is_letter(t[1]) && is_letter(t[2]) && is_letter(t[3])) { fail Error.BadChunk { at } }
+        let end = at + 12 + len
+        if end > n { fail Error.Truncated { at } }
+        let stored = be32(data, end - 4)
+        if std.hash.crc32_from(0, data[at + 4..end - 4]) != stored {
+            fail Error.BadCrc { chunk: std.text.from_utf8_lossy(t) }
+        }
+        let body: view [u8] = data[at + 8..end - 4]
+        if found is .None {
+            if !t.eq(b"IHDR") { fail Error.BadHeader { why: "first chunk is not IHDR" } }
+            if len != 13 { fail Error.BadHeader { why: "IHDR length is not 13" } }
+            found = .Some(check_ihdr(body)?)
+        } else if t.eq(b"IHDR") {
+            fail Error.BadHeader { why: "second IHDR chunk" }
+        }
+        if t.eq(b"acTL") { fail Error.Animated }
+        if is_colour_chunk(t) { colour.push_bytes(data[at..end]) }
+        if t.eq(b"IEND") { break }
+        at = end
+    }
+    let .Some(s) = found else { fail Error.BadHeader { why: "no IHDR" } }
+    Scan { colour_chunks: move colour, ..s }
+}
+
+/// The output pixel count is within `MAX_OUTPUT_PIXELS` and the encoder's single-raster limit.
+pub fn check_output(w: u64, h: u64) fails { Error } {
+    let limit = std.num.min(MAX_OUTPUT_PIXELS, image.MAX_RASTER_PIXELS)
+    if w * h > limit { fail Error.OutputTooLarge { w, h, limit } }
+}
+
+priv fn from_image(e: image.Error) -> Error {
+    match e {
+        .Malformed => .Corrupt,
+        .Unsupported => .Unsupported,
+        .PixelLimit { w, h } => .InputTooLarge { w, h },
+    }
+}
+
+/// Decodes to straight RGBA8 (16-bit samples keep their high byte).
+pub fn decode(data: [u8]) -> image.Image fails { Error } {
+    image.png_decode(data, image.Caps.default(), .Libpng) catch {
+        e => fail from_image(e),
+    }
+}
+
+/// Encodes straight RGBA8 `img` and inserts `colour_chunks` (complete chunks) right after IHDR.
+pub fn encode(img: image.Image, colour_chunks: [u8]) -> Vec<u8> fails { Error } {
+    let png = image.png_encode(img) catch {
+        _ => fail Error.Encode,
+    }
+    insert_after_ihdr(move png, colour_chunks)
+}
+
+/// Inserts complete chunks right after the IHDR chunk of `png` (whose first chunk is IHDR).
+pub fn insert_after_ihdr(move png: Vec<u8>, chunks: [u8]) -> Vec<u8> {
+    if chunks.is_empty() { return png }
+    let ihdr_end = 8 + 12 + be32(png, 8).to_u64()
+    let out = Vec.with_capacity<u8>(png.len() + chunks.len())
+    out.push_bytes(png.view_of()[0..ihdr_end])
+    out.push_bytes(chunks)
+    out.push_bytes(png.view_of()[ihdr_end..])
+    out
+}

@@ -1,0 +1,232 @@
+namespace blood_lanczos.pngio
+
+/// Appends one complete chunk (length, type, data, CRC) to `out`.
+priv fn push_chunk(mut out: Vec<u8>, kind: [u8], data: [u8]) {
+    let len = data.len().to_u32()
+    out.push(((len >> 24) & 255).to_u8())
+    out.push(((len >> 16) & 255).to_u8())
+    out.push(((len >> 8) & 255).to_u8())
+    out.push((len & 255).to_u8())
+    let from = out.len()
+    out.push_bytes(kind)
+    out.push_bytes(data)
+    let crc = std.hash.crc32_from(0, out.view_of()[from..])
+    out.push(((crc >> 24) & 255).to_u8())
+    out.push(((crc >> 16) & 255).to_u8())
+    out.push(((crc >> 8) & 255).to_u8())
+    out.push((crc & 255).to_u8())
+}
+
+/// A w x h RGBA8 image whose pixels vary, with the given alpha everywhere.
+priv fn sample_image(w: u32, h: u32, alpha: u8) -> image.Image {
+    let px: Vec<u8> = []
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            px.push((x * 40 % 256).to_u8())
+            px.push((y * 60 % 256).to_u8())
+            px.push(((x + y) * 25 % 256).to_u8())
+            px.push(alpha)
+        }
+    }
+    image.Image { w, h, pixels: move px }
+}
+
+priv fn sample_png() -> Vec<u8> fails { image.Error } {
+    image.png_encode(sample_image(3, 2, 255))?
+}
+
+/// The bytes of `png` with `chunk` (complete) inserted before the chunk that starts at `at`.
+priv fn insert_at(png: [u8], at: u64, chunk: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(png[0..at])
+    out.push_bytes(chunk)
+    out.push_bytes(png[at..])
+    out
+}
+
+priv fn one_chunk(kind: [u8], data: [u8]) -> Vec<u8> {
+    let c: Vec<u8> = []
+    push_chunk(mut c, kind, data)
+    c
+}
+
+priv fn scan_error(data: [u8]) -> str {
+    match try scan(data) {
+        .Ok(_) => "ok",
+        .Err(e) => e.message(),
+    }
+}
+
+/// Offset of the IDAT chunk in a `png_encode` output (signature + IHDR).
+const IDAT_AT: u64 = 33
+
+test "scan reads IHDR of a valid PNG" {
+    let png = sample_png()?
+    let s = scan(png)?
+    assert s.w == 3 && s.h == 2
+    assert s.depth == 8 && s.color == 2 && s.interlace == 0
+    assert s.colour_chunks.is_empty()
+}
+
+test "scan refuses a bad signature and short input" {
+    let png = sample_png()?
+    png[1] = 'X'
+    assert scan_error(png) == "not a PNG file (bad signature)"
+    assert scan_error(b"\x89PN") == "not a PNG file (bad signature)"
+    assert scan_error([]) == "not a PNG file (bad signature)"
+    assert scan_error(b"GIF89a\x00\x00\x00\x00") == "not a PNG file (bad signature)"
+}
+
+test "scan refuses a bad CRC" {
+    let png = sample_png()?
+    let last_idat_crc = png.len() - 12 - 1
+    png[last_idat_crc] = png[last_idat_crc] ^ 1
+    assert scan_error(png) == "corrupt PNG: CRC mismatch in IDAT chunk"
+    let png2 = sample_png()?
+    png2[IDAT_AT + 9] = png2[IDAT_AT + 9] ^ 0x40
+    assert scan_error(png2) == "corrupt PNG: CRC mismatch in IDAT chunk"
+    let png3 = sample_png()?
+    png3[17] = png3[17] ^ 1
+    assert scan_error(png3) == "corrupt PNG: CRC mismatch in IHDR chunk"
+}
+
+test "scan refuses truncated files" {
+    let png = sample_png()?
+    let n = png.len()
+    assert scan_error(png.view_of()[0..n - 12]).starts_with("corrupt PNG: file is truncated")
+    assert scan_error(png.view_of()[0..n - 1]).starts_with("corrupt PNG: file is truncated")
+    assert scan_error(png.view_of()[0..IDAT_AT + 20]).starts_with("corrupt PNG: file is truncated")
+    assert scan_error(png.view_of()[0..8]) == "corrupt PNG: file is truncated (at byte 8)"
+    assert scan_error(png.view_of()[0..20]) == "corrupt PNG: file is truncated (at byte 8)"
+}
+
+test "scan refuses APNG" {
+    let png = sample_png()?
+    let actl = one_chunk(b"acTL", b"\x00\x00\x00\x02\x00\x00\x00\x00")
+    let apng = insert_at(png, IDAT_AT, actl)
+    assert scan_error(apng) == "unsupported PNG: animated PNG (APNG, acTL chunk) is not supported"
+}
+
+test "scan refuses a bad IHDR" {
+    let png = sample_png()?
+    let txt = one_chunk(b"tEXt", b"a\x00b")
+    let late = insert_at(png.view_of()[0..8], 8, txt)
+    late.push_bytes(png.view_of()[8..])
+    assert scan_error(late) == "corrupt PNG: bad IHDR (first chunk is not IHDR)"
+    let ihdr: Vec<u8> = b"\x00\x00\x00\x01\x00\x00\x00\x01\x03\x02\x00\x00\x00"
+    let bad: Vec<u8> = []
+    bad.push_bytes(SIGNATURE)
+    push_chunk(mut bad, b"IHDR", ihdr)
+    push_chunk(mut bad, b"IEND", [])
+    assert scan_error(bad) == "corrupt PNG: bad IHDR (colour type 2 with bit depth 3)"
+    let zero: Vec<u8> = []
+    zero.push_bytes(SIGNATURE)
+    push_chunk(mut zero, b"IHDR", b"\x00\x00\x00\x00\x00\x00\x00\x01\x08\x02\x00\x00\x00")
+    push_chunk(mut zero, b"IEND", [])
+    assert scan_error(zero) == "corrupt PNG: bad IHDR (zero width or height)"
+}
+
+test "scan refuses an invalid chunk type" {
+    let png = sample_png()?
+    let odd = one_chunk(b"ab1d", b"")
+    assert scan_error(insert_at(png, IDAT_AT, odd)) == "corrupt PNG: invalid chunk at byte 33"
+}
+
+test "scan collects colour chunks in order and skips others" {
+    let png = sample_png()?
+    let extra: Vec<u8> = []
+    push_chunk(mut extra, b"gAMA", b"\x00\x00\xb1\x8f")
+    push_chunk(mut extra, b"tEXt", b"Comment\x00hi")
+    push_chunk(mut extra, b"sRGB", b"\x00")
+    push_chunk(mut extra, b"cHRM", b"\x00\x00\x7a\x26\x00\x00\x80\x84\x00\x00\xfa\x00\x00\x00\x80\xe8\x00\x00\x75\x30\x00\x00\xea\x60\x00\x00\x3a\x98\x00\x00\x17\x70")
+    push_chunk(mut extra, b"cICP", b"\x01\x0d\x00\x01")
+    push_chunk(mut extra, b"pHYs", b"\x00\x00\x0b\x13\x00\x00\x0b\x13\x01")
+    let with = insert_at(png, IDAT_AT, extra)
+    let s = scan(with)?
+    let want: Vec<u8> = []
+    push_chunk(mut want, b"gAMA", b"\x00\x00\xb1\x8f")
+    push_chunk(mut want, b"sRGB", b"\x00")
+    push_chunk(mut want, b"cHRM", b"\x00\x00\x7a\x26\x00\x00\x80\x84\x00\x00\xfa\x00\x00\x00\x80\xe8\x00\x00\x75\x30\x00\x00\xea\x60\x00\x00\x3a\x98\x00\x00\x17\x70")
+    push_chunk(mut want, b"cICP", b"\x01\x0d\x00\x01")
+    assert s.colour_chunks.view_of().eq(want)
+    let iccp = one_chunk(b"iCCP", b"p\x00\x00\x78\x9c\x03\x00\x00\x00\x00\x01")
+    let s2 = scan(insert_at(png, IDAT_AT, iccp))?
+    assert s2.colour_chunks.view_of().eq(iccp)
+}
+
+test "push_chunk writes a correct CRC" {
+    let c = one_chunk(b"IEND", [])
+    assert c.view_of().eq(b"\x00\x00\x00\x00IEND\xae\x42\x60\x82")
+}
+
+test "inserted chunks survive a decode round trip" {
+    let img = sample_image(5, 4, 128)
+    let chunks: Vec<u8> = []
+    push_chunk(mut chunks, b"gAMA", b"\x00\x00\xb1\x8f")
+    push_chunk(mut chunks, b"sRGB", b"\x01")
+    let png = encode(img, chunks)?
+    let s = scan(png)?
+    assert s.w == 5 && s.h == 4 && s.color == 6
+    assert s.colour_chunks.view_of().eq(chunks)
+    assert png.view_of()[IDAT_AT..IDAT_AT + chunks.len()].eq(chunks)
+    let back = decode(png)?
+    assert back.w == 5 && back.h == 4
+    assert back.pixels.view_of().eq(sample_image(5, 4, 128).pixels)
+}
+
+test "encode without colour chunks is the plain encoder output" {
+    let img = sample_image(2, 2, 255)
+    let plain = image.png_encode(img)?
+    assert encode(img, [])?.view_of().eq(plain)
+}
+
+test "decode maps decoder failures" {
+    let png = sample_png()?
+    // Garble the zlib stream but fix the CRC so only the decoder can notice.
+    let len = be32(png, IDAT_AT).to_u64()
+    let bad: Vec<u8> = []
+    bad.push_bytes(png.view_of()[0..IDAT_AT])
+    let junk: Vec<u8> = []
+    for _ in 0..len {
+        junk.push(0xff)
+    }
+    push_chunk(mut bad, b"IDAT", junk)
+    push_chunk(mut bad, b"IEND", [])
+    assert scan(bad)?.w == 3
+    let msg = match try decode(bad) {
+        .Ok(_) => "ok",
+        .Err(e) => e.message(),
+    }
+    assert msg == "corrupt PNG: image data could not be decoded"
+}
+
+test "output limit" {
+    check_output(8192, 8192)?
+    let refused = match try check_output(8193, 8192) {
+        .Ok(_) => false,
+        .Err(e) => e is .OutputTooLarge { .. },
+    }
+    assert refused
+    let msg = (Error.OutputTooLarge { w: 10, h: 20, limit: 100 }).message()
+    assert msg == "output image 10x20 (200 pixels) is over the limit of 100 pixels"
+}
+
+test "read and write through MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d")?
+        write("/d/a.png", b"abc")?
+        assert read("/d/a.png")?.view_of().eq(b"abc")
+        let names = std.sys.Fs.list("/d")?
+        assert names.len() == 1
+        let missing = match try read("/d/none.png") {
+            .Ok(_) => "",
+            .Err(e) => e.message(),
+        }
+        assert missing == "cannot read /d/none.png: no such file"
+        let dir = match try read("/d") {
+            .Ok(_) => "",
+            .Err(e) => e.message(),
+        }
+        assert dir == "cannot read /d: is a directory"
+    }
+}
