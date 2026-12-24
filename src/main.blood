@@ -7,7 +7,7 @@ pub const ERROR_PREFIX: str = "blood_lanczos: error: "
 /// Environment variable that turns on the stage timing line.
 pub const TIMING_VAR: str = "BLOOD_LANCZOS_TIMING"
 
-/// Optional environment variable selecting parallel DEFLATE mode (`fast` or default `balanced`).
+/// Optional environment variable selecting parallel DEFLATE mode (default `fast`; set `balanced` for smaller files).
 pub const COMPRESS_VAR: str = "BLOOD_LANCZOS_COMPRESS"
 
 /// Nanoseconds spent in each stage.

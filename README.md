@@ -14,7 +14,7 @@ Blood 0.0.21 is needed. In the shell this was built in, `blood` was **not** on P
 
 ```sh
 export PATH=/home/box/.local/bin:$PATH
-blood check && blood lint && blood test      # 67 Blood tests
+blood check && blood lint && blood test      # 70 Blood tests
 blood build -o bin/blood_lanczos             # release (optimised) build
 bin/blood_lanczos "$PWD/examples/logo_eof_softalpha.png" 2
 blood bench                                  # micro-benchmarks in src/bench.blood
@@ -27,17 +27,18 @@ refuses to load a package folder that contains one.
 | file | contents |
 |---|---|
 | `src/resample.blood` | the Lanczos3 core: `resize_rgba` (pure), `resize_rgba_par` (`PoolTasks`), `Plan` + L1-hot 2-row streaming, direct RGB8 widening |
-| `src/pngdec.blood` | fast direct strided RGB8 PNG decoder with 8-row mixed `Up`/`Paeth` AVX2 diagonal wavefront unfilter |
-| `src/pngenc.blood` | parallel striped PNG encoder: stride-sampled SIMD filtering, sync-flushed LZ77 + Dynamic Huffman DEFLATE, `adler32_combine`, fused opaque pipeline |
+| `src/pngdec.blood` | fast direct strided RGB8 PNG decoder with parallel 2-pass `None`/`Sub` unfilter, zero-residual 8-row mixed `Up`/`Paeth` AVX2 wavefront, SIMD 4-row/single-row fallbacks, and zero-copy multi-IDAT stored inflate |
+| `src/pngenc.blood` | parallel striped PNG encoder: fixed `Up` SIMD RGB filtering (with same-row fast path), sync-flushed LZ77 + Dynamic Huffman DEFLATE (`Fast` default, optional `Balanced`), `adler32_combine`, fused opaque pipeline |
 | `src/cli.blood` | argument parsing and validation, size rule, output naming, exit codes |
 | `src/pngio.blood` | chunk scan (CRC, IHDR, APNG, tRNS, colour chunks), size limits, fallback decode/encode via `pkg/image`, atomic write |
 | `src/main.blood` | `run(args) -> u8 needs { Fs, Stdio, Env, Tasks }`, `main()` wiring `PoolTasks`, optional stage timing |
-| `src/*_tests.blood` | 67 Blood tests; end-to-end tests run on `std.sys.MemFs` + `Stdio.Capture` + `Tasks.Deterministic` fakes |
+| `src/*_tests.blood` | 70 Blood tests; end-to-end tests run on `std.sys.MemFs` + `Stdio.Capture` + `Tasks.Deterministic` fakes |
 | `src/bench.blood` | `blood bench` functions (decode / resample / encode separately, synthetic in-memory images) |
 | `scripts/` | Python harness: Pillow comparison, invalid inputs, benchmarks, exact model, test image generator |
 | `results/` | the committed reports (`results/opt/` holds the optimisation profile, techniques log, and before/after/Pillow tables) |
-| `OPTIMIZATIONS.md` | human-readable log of every speed technique tried in rounds 2 and 3, kept or undone, with results |
+| `OPTIMIZATIONS.md` | human-readable log of every speed technique tried in rounds 2, 3 and 4, kept or undone, with results |
 | `results/opt2/changes.csv` | raw per-commit round-3 ledger data (one row per commit) |
+| `results/opt3/changes.csv` | raw per-commit round-4 ledger data (one row per commit) |
 
 ## Reference implementation and licence
 
@@ -81,8 +82,8 @@ shows this, and the test "premultiplication proof" checks it.
 **Speed.** Zero `unsafe` blocks across the entire codebase; all low-level performance helpers are safe Blood using `std.simd` and scoped `@overflow(wrap)` annotations:
 - **Multi-core parallelism (`std.tasks.PoolTasks`):** uses all available CPU cores by default (override with `BLOOD_THREADS=1` for single-threaded runs; tiny images `<32 KiB` raw / `<65,536` pixels bypass threading with zero pool overhead). 1-thread and 8-thread runs produce **SHA-256 byte-identical** PNGs.
 - **Resampling (`src/resample.blood`):** 4-way unrolled `u8x32` opacity scan (skipped when IHDR color type is 0/2 without `tRNS`), SIMD `u8x16 -> i32x8 -> f32x8` premultiply/widen (direct RGB8 widening without RGBA8 input expansion), 256-bit `f32x8` paired-tap horizontal pass batched 4 source rows at a time, and a fused vertical + unpremultiply pass keeping 8 pixels (`4 × f32x8`) in YMM registers straight to 2-swizzle `u8x16` byte packing.
-- **Fused stripe pipeline & parallel PNG encoder (`src/pngenc.blood`):** on large opaque images, each of up to 16 dynamic work-stealing stripes (`std.tasks.par_map_dynamic`) resamples into two L1-hot `ow * 4`-byte rolling row buffers (`std.mem.swap`), filters rows via stride-sampled 5-filter selection (scoring 1 of 8 rows, emitting intermediate rows directly via `image.png.filter_rgb_bulk_*`) into a reusable `<=512 KiB` L2-resident chunk buffer, and compresses with an L2-resident 15-bit 4-byte hash-chain (`u16` delta ring, depth 24, `max_lazy = 16`, 2-byte end-of-match reject) + O(1) 3-byte hash probe + 12,288-token canonical Dynamic Huffman encoder (`Balanced` default; set `BLOOD_LANCZOS_COMPRESS=fast` for the 2-way `hash4 + hash3` matcher) with RFC 1951 sync-flush stitching and associative `adler32_combine`. This eliminates both the full-frame RGBA8 output buffer (144–225 MB on big upscales) and the full-frame filtered raster buffer (108–169 MB).
-- **Direct RGB8 PNG decode (`src/pngdec.blood`):** for non-interlaced 8-bit RGB8 inputs without `tRNS`, skips redundant CRC-32 re-checking (already verified by `pngio.scan`), inflates into `h * (1 + 3*w)` bytes, and unfilters in-place with an 8-row `u8x32` mixed `Up`/`Paeth` diagonal wavefront (`wave8_rgb_up_paeth`), avoiding row compaction and RGB8→RGBA8 expansion.
+- **Fused stripe pipeline & parallel PNG encoder (`src/pngenc.blood`):** on large opaque images, each of up to 16 dynamic work-stealing stripes (`std.tasks.par_map_dynamic`) resamples into two L1-hot `ow * 4`-byte rolling row buffers (`std.mem.swap`), filters opaque RGB rows after row 0 with `try_same_row_tag` + fixed `Up` (`filter_rgb_direct` -> `image.png.filter_rgb_bulk_sub`, with full 5-filter scoring on row 0 and RGBA stripes) into a reusable `<=512 KiB` L2-resident chunk buffer, and compresses by default with the `Fast` 2-way `hash4` + 1-way `hash3` + 1-step lazy 32,768-token Dynamic Huffman matcher (set `BLOOD_LANCZOS_COMPRESS=balanced` for the optional smaller-file `Balanced` 15-bit 4-byte hash-chain matcher: depth 6, `max_lazy = 8`, `nice_len = 64`, `max_insert = 16`, 12,288-token blocks) with RFC 1951 sync-flush stitching and associative `adler32_combine`. This eliminates both the full-frame RGBA8 output buffer (144–225 MB on big upscales) and the full-frame filtered raster buffer (108–169 MB).
+- **Direct RGB8 PNG decode (`src/pngdec.blood`):** for non-interlaced 8-bit RGB8 inputs without `tRNS`, skips redundant CRC-32 re-checking (already verified by `pngio.scan`), streams stored multi-IDAT files directly into `raw` without a gather copy, inflates compressed streams into `h * (1 + 3*w)` bytes, and unfilters in-place in parallel across `None`/`Sub` restart rows (`unfilter_rgb_inplace_par`) using an 8-row `u8x32` mixed `Up`/`Paeth` diagonal wavefront with a zero-residual copy-above fast path plus 4-row and `i16x8` SIMD fallbacks, avoiding row compaction and RGB8→RGBA8 expansion.
 - **Low-level idioms explained:** `@overflow(wrap)` is confined strictly to wrapping SIMD/bit-twiddling/hash/Huffman helpers (keeping outer loop counters non-wrapping so Blood's prover and LLVM eliminate bounds checks); `[0u8; 32]` stack staging arrays in `f32x8_bits` / `store_low_bytes` / `pack_pair16` are zero-cost bitcasts eliminated by LLVM SROA (idiom from Blood's `pkg/image`).
 
 **Output size.** Factor `k > 0` gives `n·k`. Factor `−k` gives `max(1, ⌊(2n + k) / 2k⌋)`, i.e. `n/k` rounded to the
@@ -216,7 +217,7 @@ Two of these tests were deliberately broken to show they catch a kernel that is 
 
 - **Machine and versions:** Intel Xeon (Sapphire/Emerald Rapids class) KVM guest, 8 vCPUs, 16 GB RAM, no swap. Blood 0.0.21 release build (x86-64-v3, AVX2+FMA; overflow and bounds checks on by default; 0 `unsafe`). Optional `--lto thin` adds another ~3–10% on 8-thread upscales; the table below uses plain `blood build`.
 - **Threads:** Blood uses `std.tasks.PoolTasks` (shown separately for `1T` and `8T`; **1T and 8T outputs are SHA-256 byte-identical on all 21/21 cases** in both `Balanced` and `Fast` modes). **Pillow runs on 1 thread**; the table reports Pillow's work-only time (`pil_total`, excluding ~45–55 ms of Python start-up) while Blood times are full process wall time (fork to exit).
-- **Compression default & optional `Fast` mode:** The default `Balanced` parallel DEFLATE (4-byte hash chain depth 24 + O(1) 3-byte hash + lazy matching) **matches or beats `b581f39` on file size** on every diagram (`0.991–1.004×` old, `0.936–0.984×` Pillow) and every `ui_tab_picker` downscale (`0.980–0.993×` old), stays within `+1.2–3.2%` of old (`0.974–0.989×` Pillow) on 17 MP downscales, and cuts the `ui_tab_picker` upscale size gap from `+13–17%` down to **`+4.2–6.6%`**. Setting `BLOOD_LANCZOS_COMPRESS=fast` (CLI unchanged) selects the lighter 2-way matcher for another `10–23 ms` off large 8T upscales (`ui_tab_picker x4`: `26.1` vs `36.1 ms`; `diagram x5`: `82.6` vs `105.4 ms`) at `+4–17%` larger files.
+- **Compression default & optional `Balanced` mode:** Default mode is `Fast` parallel DEFLATE (2-way `hash4` + 1-way `hash3` + 1-step lazy) paired with fixed `Up` filtering on opaque RGB rows after row 0 (`+6.86%` total bytes over the 457 outputs vs round-3 `8c58d80`, worst >100 KiB `+17.03%`). Set `BLOOD_LANCZOS_COMPRESS=balanced` (CLI unchanged) to select the optional smaller-file `Balanced` hash-chain matcher (depth 6, `max_lazy = 8`, `nice_len = 64`, `max_insert = 16`). The historical Round 2 table below shows the earlier `Balanced` (depth 24) vs `Fast` measurements; Round 3 and Round 4 measurements live in [`OPTIMIZATIONS.md`](OPTIMIZATIONS.md) and `results/opt3/`.
 
 | image | factor | output | Old Blood (1T) ms | Bal (1T) ms | Bal (8T) ms | Fast (8T) ms | Pillow work (1T) ms | Bal 1T vs Old | Bal 8T vs Old | Bal 8T vs Pil | Old→Bal 8T RSS MiB | Bal/Old (Bal/Pil) size |
 |---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|
@@ -254,13 +255,11 @@ Two of these tests were deliberately broken to show they catch a kernel that is 
 - Resampling is done on the stored values (usually sRGB gamma-encoded), not in linear light. Pillow does the same.
 - Single-stream zlib inflation during PNG decode remains single-threaded (~32 ms floor on the 17.4 MP diagram), making
   decode the dominant stage on very large downscales.
-- Parallel sync-flushed DEFLATE (`Balanced` default) matches or beats `b581f39` on diagrams and downscales, with a
-  modest `+4–7%` size increase on upscaled UI screenshots (`BLOOD_LANCZOS_COMPRESS=fast` trades `+4–17%` size for
-  extra speed on large upscales). Outside the benchmark table the increase can be larger: upscaled icons and
-  alpha logos are `+12–17%` (`icon_pwa512 x3` 1.171×, `logo_eof_softalpha x2` 1.119×, `logo_eof_softalpha /2` 1.070×),
-  and some synthetic patterns are much larger (`syn_checker_255 x3` 2.99×, `syn_gradient_256 x5` 1.81×,
-  `syn_photo_640x480 x5` 1.20×). Over all 457 outputs, Balanced is larger than `b581f39` in 147 cases and smaller
-  in 51 (total bytes +2.0%); Fast is larger again than Balanced on most outputs.
+- Parallel sync-flushed DEFLATE (`Fast` default with fixed `Up` filtering on opaque RGB rows after row 0) adds
+  `+6.86%` total bytes over the 457 outputs vs round-3 `8c58d80` (worst >100 KiB `+17.03%` on `ui_tab_picker x2`;
+  set `BLOOD_LANCZOS_COMPRESS=balanced` for smaller files with the hash-chain matcher). Outside the >100 KiB set,
+  some small synthetic patterns grow more (`syn_greya16 x5` 2.23×). See [`OPTIMIZATIONS.md`](OPTIMIZATIONS.md) for
+  full Round 2–4 size and timing details.
 - File names that are not valid UTF-8 are refused as "no such file", because `std.os.args()` replaces bad bytes.
 - A symlink input gets its output next to the link, named after the link. If the output name is already a symlink, the
   link is replaced, never its target.

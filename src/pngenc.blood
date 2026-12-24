@@ -592,11 +592,11 @@ priv fn emit_dynamic_block(
 }
 
 /// Compression preset for the parallel DEFLATE encoder.
-/// - `Balanced` (default): 4-byte hash-chain LZ77 (depth 24, `max_lazy = 16`, 2-byte end-of-match
-///   reject) + O(1) 3-byte hash table (`d <= 32 KiB`) + 12,288-token Dynamic Huffman blocks;
-///   matches or beats `b581f39` on diagrams/downscales and stays within 4–7% on upscaled screenshots.
-/// - `Fast`: 2-way `hash4` + 1-way `hash3` + 1-step lazy matching (`BLOOD_LANCZOS_COMPRESS=fast`);
-///   ~10–30% faster wall time on upscales at +4–17% larger files.
+/// - `Fast` (default): 2-way `hash4` + 1-way `hash3` + 1-step lazy matching (32,768-token Dynamic
+///   Huffman blocks); fastest save time on both 1 and 8 cores.
+/// - `Balanced` (optional, set `BLOOD_LANCZOS_COMPRESS=balanced` for smaller files): 4-byte
+///   hash-chain LZ77 (depth 6, `max_lazy = 8`, `nice_len = 64`, `max_insert = 16`, 2-byte
+///   end-of-match reject) + O(1) 3-byte hash table (`d <= 32 KiB`) + 12,288-token Dynamic Huffman.
 @derive(Copy, Eq)
 pub enum CompressMode {
     Balanced
