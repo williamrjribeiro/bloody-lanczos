@@ -1513,8 +1513,7 @@ priv fn run_fused_plan(
     let ow = out_w.to_u64()
     let oh = out_h.to_u64()
     let t_all0 = std.perf.now_ns()
-    let work_bytes = std.num.max<u64>(raw_rgb, plan.in_pixels() * 3)
-    let want = std.num.max<u64>(1, (work_bytes + 262_143) / 262_144)
+    let want = std.num.max<u64>(1, (raw_rgb + 262_143) / 262_144)
     let n_stripes = std.num.min<u64>(std.num.min<u64>(want, 16u64), std.num.max<u64>(1u64, oh / 4))
     let threads = std.tasks.Tasks.width()
     let stripes = if threads <= 1 || n_stripes <= 1 {

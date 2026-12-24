@@ -1148,11 +1148,6 @@ pub struct Plan {
     vtaps: Taps
 }
 
-/// Total input pixel count (`iw * ih`) for work-aware parallel stripe sizing.
-pub fn Plan.in_pixels(plan: Plan) -> u64 {
-    plan.iw * plan.ih
-}
-
 /// Builds a shareable Lanczos3 plan for resizing packed RGBA8 `w x h` to `out_w x out_h`.
 pub fn Plan.new(w: u32, h: u32, out_w: u32, out_h: u32, opaque: bool) -> Plan
     requires w > 0 && h > 0 && out_w > 0 && out_h > 0
