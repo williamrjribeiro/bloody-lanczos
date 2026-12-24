@@ -7,6 +7,9 @@ pub const ERROR_PREFIX: str = "blood_lanczos: error: "
 /// Environment variable that turns on the stage timing line.
 pub const TIMING_VAR: str = "BLOOD_LANCZOS_TIMING"
 
+/// Optional environment variable selecting parallel DEFLATE mode (`fast` or default `balanced`).
+pub const COMPRESS_VAR: str = "BLOOD_LANCZOS_COMPRESS"
+
 /// Nanoseconds spent in each stage.
 @derive(Copy)
 pub struct Timing {
@@ -30,7 +33,8 @@ pub fn Timing.line(t: Timing) -> str {
 }
 
 /// Reads, checks, resizes and writes one image; returns the stage timings.
-pub fn convert(req: cli.Request) -> Timing needs { std.sys.Fs, std.tasks.Tasks } fails { pngio.Error } {
+pub fn convert(req: cli.Request) -> Timing needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { pngio.Error } {
+    let mode: pngenc.CompressMode = if (std.sys.Env.var(COMPRESS_VAR) ?? "") == "fast" { .Fast } else { .Balanced }
     let bytes = pngio.read(req.input)?
     let info = pngio.scan(bytes)?
     let out_w = cli.scaled(info.w, req.factor)
@@ -41,11 +45,11 @@ pub fn convert(req: cli.Request) -> Timing needs { std.sys.Fs, std.tasks.Tasks }
     let t1 = std.perf.now_ns()
     let enc = match move decoded {
         .RgbStrided { w, h, stride, raw } => {
-            pngenc.resize_rgb_strided_and_encode_par(raw, w, h, stride, out_w.to_u32(), out_h.to_u32(), info.colour_chunks)?
+            pngenc.resize_rgb_strided_and_encode_par(raw, w, h, stride, out_w.to_u32(), out_h.to_u32(), info.colour_chunks, mode)?
         },
         .Rgba { w, h, pixels } => {
             let known_opaque = (info.color == 0 || info.color == 2) && !info.has_trns
-            pngenc.resize_and_encode_par(pixels, w, h, out_w.to_u32(), out_h.to_u32(), known_opaque, info.colour_chunks)?
+            pngenc.resize_and_encode_par(pixels, w, h, out_w.to_u32(), out_h.to_u32(), known_opaque, info.colour_chunks, mode)?
         },
     }
     let t3 = std.perf.now_ns()

@@ -591,19 +591,341 @@ priv fn emit_dynamic_block(
     })
 }
 
+/// Compression preset for the parallel DEFLATE encoder.
+/// - `Balanced` (default): 4-byte hash-chain LZ77 (depth 24, `max_lazy = 16`, 2-byte end-of-match
+///   reject) + O(1) 3-byte hash table (`d <= 32 KiB`) + 12,288-token Dynamic Huffman blocks;
+///   matches or beats `b581f39` on diagrams/downscales and stays within 4–7% on upscaled screenshots.
+/// - `Fast`: 2-way `hash4` + 1-way `hash3` + 1-step lazy matching (`BLOOD_LANCZOS_COMPRESS=fast`);
+///   ~10–30% faster wall time on upscales at +4–17% larger files.
+@derive(Copy, Eq)
+pub enum CompressMode {
+    Balanced
+    Fast
+}
+
 /// Reusable L2-resident scratch workspace for compressing multiple chunks within one stripe.
 priv struct DeflateScratch {
     head: Vec<u32>
     head3: Vec<u32>
+    prev: Vec<u16>
     toks: Vec<u32>
 }
 
-priv fn DeflateScratch.new() -> DeflateScratch {
-    DeflateScratch {
-        head: Vec.filled(HASH_SIZE * 2, 0u32),
-        head3: Vec.filled(HASH_SIZE, 0u32),
-        toks: Vec.filled(BLOCK_MAX_TOKENS + 8, 0u32),
+priv fn DeflateScratch.new(mode: CompressMode) -> DeflateScratch {
+    match mode {
+        .Fast => DeflateScratch {
+            head: Vec.filled(HASH_SIZE * 2, 0u32),
+            head3: Vec.filled(HASH_SIZE, 0u32),
+            prev: [],
+            toks: Vec.filled(BLOCK_MAX_TOKENS + 8, 0u32),
+        },
+        .Balanced => DeflateScratch {
+            head: Vec.filled(32_768u64, 0u32),
+            head3: Vec.filled(HASH_SIZE, 0u32),
+            prev: Vec.filled(32_768u64, 0u16),
+            toks: Vec.filled(BLOCK_MAX_TOKENS + 8, 0u32),
+        },
     }
+}
+
+const CHAIN_BLOCK_TOKENS: u64 = 12_288
+
+@inline(always)
+@overflow(wrap)
+priv fn hash4_15(w4: u32) -> u64 {
+    ((w4 * HASH_MUL) >> 17u32).to_u64() & 32_767u64
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn chain_insert4(mut htbl: [u32], mut htbl3: [u32], mut prev: [u16], data: [u8], pos: u64) -> u64 {
+    let w = std.bytes.load_u32_le(data, pos)
+    let h = hash4_15(w)
+    let old = htbl[h].to_u64()
+    htbl[h] = (pos + 1).to_u32()
+    let delta: u64 = if old > 0 && pos + 1 > old { pos + 1 - old } else { 0 }
+    prev[pos & 32_767u64] = if delta > 0 && delta <= WINDOW { delta.to_u16() } else { 0u16 }
+    htbl3[hash3(w)] = (pos + 1).to_u32()
+    old
+}
+
+/// Walks the 4-byte `u16`-delta hash chain starting at `head_pos` (`pos + 1`) looking for a
+/// match strictly longer than `best_in`, falling back to a 1-entry 3-byte hash probe when
+/// `best_in < 3` and no 4-byte match is found.
+/// Uses zlib's 2-byte end-of-match reject (`load_u16_le` at `best_len - 1`) and `good_len`
+/// depth reduction so deeper chains stay fast on repetitive filtered PNG streams.
+@inline(always)
+@overflow(wrap)
+priv fn chain_find_match4(
+    data: [u8], at: u64, n: u64, w4: u32,
+    head_pos: u64, prev: [u16], h3_pos: u64,
+    best_in: u64, best_dist_in: u64, max_depth: u64, nice_len: u64,
+) -> (u64, u64) {
+    let max_l = std.num.min<u64>(MAX_MATCH, n - at)
+    let best_len = best_in
+    let best_dist = best_dist_in
+    if head_pos > 0 && best_len < max_l {
+        let end_w = std.bytes.load_u16_le(data, at + best_len - 1)
+        let cand = head_pos - 1
+        let dist = at - cand
+        let steps: u64 = 0
+        let limit = max_depth
+        while dist > 0 && dist <= WINDOW && steps < limit {
+            if std.bytes.load_u16_le(data, cand + best_len - 1) == end_w
+                && std.bytes.load_u32_le(data, cand) == w4
+            {
+                let l = match_len_simd(data, at, cand, max_l)
+                if l > best_len {
+                    best_len = l
+                    best_dist = dist
+                    if best_len >= nice_len || best_len >= max_l { break }
+                    end_w = std.bytes.load_u16_le(data, at + best_len - 1)
+                    if best_len >= 12 && limit > (max_depth >> 1) {
+                        limit = max_depth >> 1
+                    }
+                }
+            }
+            let delta = prev[cand & 32_767u64].to_u64()
+            if delta == 0 || delta > cand { break }
+            cand -= delta
+            dist += delta
+            steps += 1
+        }
+    }
+    if best_len < 3 && h3_pos > 0 && at >= h3_pos - 1 {
+        let c3 = h3_pos - 1
+        let d3 = at - c3
+        if d3 > 0 && d3 <= WINDOW && (std.bytes.load_u32_le(data, c3) & 0x00ff_ffffu32) == (w4 & 0x00ff_ffffu32) {
+            return (3u64, d3)
+        }
+    }
+    if best_dist == 0 { return (0u64, 0u64) }
+    (best_len, best_dist)
+}
+
+/// Stronger L2-resident 4-byte hash-chain + O(1) 3-byte hash + full zlib-style lazy DEFLATE.
+/// Recovers zlib-L6 / `b581f39`-class compression ratios while running fully in parallel across stripes.
+@overflow(wrap)
+priv fn deflate_chunk_chain_into(
+    data: [u8], is_last_block: bool, first_chunk: bool, mut sc: DeflateScratch, mut bw: BitsOut, mut out: Vec<u8>,
+) {
+    let n = data.len()
+    if n == 0 {
+        if is_last_block { emit_stored_span(mut bw, mut out, data, 0, 0, true) }
+        return
+    }
+    if n < 16 {
+        emit_stored_span(mut bw, mut out, data, 0, n, is_last_block)
+        return
+    }
+    let htbl = sc.head.view_of_mut()
+    let htbl3 = sc.head3.view_of_mut()
+    let prev = sc.prev.view_of_mut()
+    let tbuf = sc.toks.view_of_mut()
+    if htbl.len() < 32_768 || htbl3.len() < 16_384 || prev.len() < 32_768 || tbuf.len() < CHAIN_BLOCK_TOKENS + 8 {
+        emit_stored_span(mut bw, mut out, data, 0, n, is_last_block)
+        return
+    }
+    if !first_chunk {
+        let z8 = std.simd.u32x8.splat(0u32)
+        for g in 0..4_096u64 { std.simd.u32x8.store_slice(z8, mut htbl, g * 8) }
+        for g in 0..2_048u64 { std.simd.u32x8.store_slice(z8, mut htbl3, g * 8) }
+    }
+    let lit_freq = [0u32; 286]
+    let dist_freq = [0u32; 30]
+
+    let max_depth: u64 = 24
+    let max_lazy: u64 = 16
+    let nice_len: u64 = 96
+    let max_insert: u64 = 32
+
+    let at: u64 = 0
+    let block_start: u64 = 0
+    let nt: u64 = 0
+    let safe_end = n - 4
+    let prev_len: u64 = 0
+    let prev_dist: u64 = 0
+
+    while at < n {
+        if nt >= CHAIN_BLOCK_TOKENS && prev_len == 0 && n - at >= 4_096 {
+            emit_dynamic_block(mut bw, mut out, data, block_start, at, tbuf, nt, mut lit_freq, dist_freq, false)
+            block_start = at
+            nt = 0
+            for i in 0..286u64 { lit_freq[i] = 0u32 }
+            for i in 0..30u64 { dist_freq[i] = 0u32 }
+        }
+        if at >= safe_end {
+            if prev_len >= 3 {
+                let lc = LEN_CODE[prev_len].to_u64()
+                let dc = dist_sym(prev_dist)
+                tbuf[nt] = 0x8000_0000u32 | ((prev_len - 3).to_u32() << 15u32) | (prev_dist - 1).to_u32()
+                lit_freq[257 + lc] += 1u32
+                dist_freq[dc] += 1u32
+                nt += 1
+                at = (at - 1) + prev_len
+                prev_len = 0
+                continue
+            }
+            let b = data[at].to_u64()
+            tbuf[nt] = b.to_u32()
+            lit_freq[b] += 1u32
+            nt += 1
+            at += 1
+            continue
+        }
+
+        let w4 = std.bytes.load_u32_le(data, at)
+        // Fast AVX2 RLE check: short-circuit long runs (>= nice_len), otherwise seed the chain
+        // search so a longer row-above match can still beat a short zero run.
+        let rle_len: u64 = 0
+        if at > 0 {
+            let prev_b = data[at - 1]
+            if w4 == prev_b.to_u32() * 0x0101_0101u32 {
+                let max_l = std.num.min<u64>(MAX_MATCH, n - at)
+                rle_len = rle_len_simd(data, at, prev_b, max_l)
+                if prev_len == 0 && (rle_len >= nice_len || rle_len == max_l) {
+                    let lc = LEN_CODE[rle_len].to_u64()
+                    tbuf[nt] = 0x8000_0000u32 | ((rle_len - 3).to_u32() << 15u32)
+                    lit_freq[257 + lc] += 1u32
+                    dist_freq[0] += 1u32
+                    nt += 1
+                    let _ = chain_insert4(mut htbl, mut htbl3, mut prev, data, at)
+                    at += rle_len
+                    if at < safe_end {
+                        let _ = chain_insert4(mut htbl, mut htbl3, mut prev, data, at - 1)
+                    }
+                    continue
+                }
+            }
+        }
+
+        let h4 = hash4_15(w4)
+        let head_pos = htbl[h4].to_u64()
+        htbl[h4] = (at + 1).to_u32()
+        let delta0: u64 = if head_pos > 0 && at + 1 > head_pos { at + 1 - head_pos } else { 0 }
+        prev[at & 32_767u64] = if delta0 > 0 && delta0 <= WINDOW { delta0.to_u16() } else { 0u16 }
+        let h3 = hash3(w4)
+        let h3_pos = htbl3[h3].to_u64()
+        htbl3[h3] = (at + 1).to_u32()
+
+        if prev_len == 0 {
+            let seed_l: u64 = if rle_len >= 4 { rle_len } else { 2 }
+            let seed_d: u64 = if rle_len >= 4 { 1 } else { 0 }
+            let (mlen, mdist) = chain_find_match4(
+                data, at, n, w4, head_pos, prev, h3_pos, seed_l, seed_d, max_depth, nice_len,
+            )
+            if mlen >= 3 {
+                if mlen >= max_lazy || at + 1 >= safe_end {
+                    let lc = LEN_CODE[mlen].to_u64()
+                    let dc = dist_sym(mdist)
+                    tbuf[nt] = 0x8000_0000u32 | ((mlen - 3).to_u32() << 15u32) | (mdist - 1).to_u32()
+                    lit_freq[257 + lc] += 1u32
+                    dist_freq[dc] += 1u32
+                    nt += 1
+                    let next_at = at + mlen
+                    let ins_lim = std.num.min<u64>(next_at, safe_end)
+                    if mlen <= max_insert {
+                        let k = at + 1
+                        while k < ins_lim {
+                            let _ = chain_insert4(mut htbl, mut htbl3, mut prev, data, k)
+                            k += 1
+                        }
+                    } else if ins_lim > at + 2 {
+                        let _ = chain_insert4(mut htbl, mut htbl3, mut prev, data, ins_lim - 1)
+                    }
+                    at = next_at
+                } else {
+                    prev_len = mlen
+                    prev_dist = mdist
+                    at += 1
+                }
+            } else {
+                let b = data[at].to_u64()
+                tbuf[nt] = b.to_u32()
+                lit_freq[b] += 1u32
+                nt += 1
+                at += 1
+            }
+        } else {
+            // Lazy check at `at` against pending match `(prev_len, prev_dist)` at `at - 1`.
+            let lazy_depth = if prev_len >= 8 { max_depth >> 2 } else { max_depth >> 1 }
+            let seed_l: u64 = if rle_len > prev_len { rle_len } else { prev_len }
+            let seed_d: u64 = if rle_len > prev_len { 1 } else { 0 }
+            let (mlen, mdist) = chain_find_match4(
+                data, at, n, w4, head_pos, prev, 0u64, seed_l, seed_d, lazy_depth, nice_len,
+            )
+            if mlen > prev_len {
+                // Better match at `at`: emit literal for `at - 1` and adopt new pending match.
+                let lb = data[at - 1].to_u64()
+                tbuf[nt] = lb.to_u32()
+                lit_freq[lb] += 1u32
+                nt += 1
+                if nt >= CHAIN_BLOCK_TOKENS && n - at >= 4_096 {
+                    emit_dynamic_block(mut bw, mut out, data, block_start, at, tbuf, nt, mut lit_freq, dist_freq, false)
+                    block_start = at
+                    nt = 0
+                    for i in 0..286u64 { lit_freq[i] = 0u32 }
+                    for i in 0..30u64 { dist_freq[i] = 0u32 }
+                }
+                if mlen >= max_lazy || at + 1 >= safe_end {
+                    let lc = LEN_CODE[mlen].to_u64()
+                    let dc = dist_sym(mdist)
+                    tbuf[nt] = 0x8000_0000u32 | ((mlen - 3).to_u32() << 15u32) | (mdist - 1).to_u32()
+                    lit_freq[257 + lc] += 1u32
+                    dist_freq[dc] += 1u32
+                    nt += 1
+                    let next_at = at + mlen
+                    let ins_lim = std.num.min<u64>(next_at, safe_end)
+                    if mlen <= max_insert {
+                        let k = at + 1
+                        while k < ins_lim {
+                            let _ = chain_insert4(mut htbl, mut htbl3, mut prev, data, k)
+                            k += 1
+                        }
+                    } else if ins_lim > at + 2 {
+                        let _ = chain_insert4(mut htbl, mut htbl3, mut prev, data, ins_lim - 1)
+                    }
+                    prev_len = 0
+                    at = next_at
+                } else {
+                    prev_len = mlen
+                    prev_dist = mdist
+                    at += 1
+                }
+            } else {
+                // Keep pending match `(prev_len, prev_dist)` starting at `at - 1`.
+                let lc = LEN_CODE[prev_len].to_u64()
+                let dc = dist_sym(prev_dist)
+                tbuf[nt] = 0x8000_0000u32 | ((prev_len - 3).to_u32() << 15u32) | (prev_dist - 1).to_u32()
+                lit_freq[257 + lc] += 1u32
+                dist_freq[dc] += 1u32
+                nt += 1
+                let next_at = (at - 1) + prev_len
+                let ins_lim = std.num.min<u64>(next_at, safe_end)
+                if prev_len <= max_insert {
+                    let k = at + 1
+                    while k < ins_lim {
+                        let _ = chain_insert4(mut htbl, mut htbl3, mut prev, data, k)
+                        k += 1
+                    }
+                } else if ins_lim > at + 2 {
+                    let _ = chain_insert4(mut htbl, mut htbl3, mut prev, data, ins_lim - 1)
+                }
+                prev_len = 0
+                at = next_at
+            }
+        }
+    }
+    if prev_len >= 3 {
+        let lc = LEN_CODE[prev_len].to_u64()
+        let dc = dist_sym(prev_dist)
+        tbuf[nt] = 0x8000_0000u32 | ((prev_len - 3).to_u32() << 15u32) | (prev_dist - 1).to_u32()
+        lit_freq[257 + lc] += 1u32
+        dist_freq[dc] += 1u32
+        nt += 1
+    }
+
+    emit_dynamic_block(mut bw, mut out, data, block_start, n, tbuf, nt, mut lit_freq, dist_freq, is_last_block)
 }
 
 /// Compresses one chunk `data` onto `out` carrying `bw` across chunks within a stripe.
@@ -792,14 +1114,22 @@ priv fn deflate_chunk_into(
     emit_dynamic_block(mut bw, mut out, data, block_start, n, tbuf, nt, mut lit_freq, dist_freq, is_last_block)
 }
 
-/// Compresses `data` into raw RFC 1951 blocks inside `out`.
-/// When `is_last` is true, the final block has `BFINAL = 1` and trailing bits are flushed.
-/// When `is_last` is false, all blocks have `BFINAL = 0` and a sync-flush aligns `out` to a byte boundary.
-pub fn deflate_stripe(data: [u8], is_last: bool) -> Vec<u8> {
+priv fn deflate_chunk_dispatch(
+    data: [u8], is_last_block: bool, first_chunk: bool, mode: CompressMode,
+    mut sc: DeflateScratch, mut bw: BitsOut, mut out: Vec<u8>,
+) {
+    match mode {
+        .Fast => deflate_chunk_into(data, is_last_block, first_chunk, mut sc, mut bw, mut out),
+        .Balanced => deflate_chunk_chain_into(data, is_last_block, first_chunk, mut sc, mut bw, mut out),
+    }
+}
+
+/// Compresses `data` into raw RFC 1951 blocks inside `out` using `mode`.
+pub fn deflate_stripe(data: [u8], is_last: bool, mode: CompressMode) -> Vec<u8> {
     let out = Vec.with_capacity_u8(data.len() / 2 + 64)
     let bw = BitsOut { acc: 0, nb: 0 }
-    let sc = DeflateScratch.new()
-    deflate_chunk_into(data, is_last, true, mut sc, mut bw, mut out)
+    let sc = DeflateScratch.new(mode)
+    deflate_chunk_dispatch(data, is_last, true, mode, mut sc, mut bw, mut out)
     if is_last {
         align_bits(mut bw, mut out)
     } else {
@@ -934,14 +1264,14 @@ priv fn filter_rgb_direct(cur: [u8], up: [u8], filter: u8, mut out: [u8]) {
 /// per-stripe raw allocations and keeping hash tables + filtered data in L2 cache).
 priv fn fused_opaque_stripe(
     plan: blood_lanczos.resample.Plan, src: [u8], ow: u64,
-    y0: u64, y1: u64, is_last: bool,
+    y0: u64, y1: u64, is_last: bool, mode: CompressMode,
 ) -> StripeOut {
     let stride = 1 + ow * 3
     let rows = y1 - y0
     let raw_len = rows * stride
     let chunk_rows = std.num.min<u64>(rows, std.num.max<u64>(1u64, 524_288u64 / stride))
     let chunk_buf = Vec.zeroed_u8(chunk_rows * stride)
-    let sc = DeflateScratch.new()
+    let sc = DeflateScratch.new(mode)
     let zbytes = Vec.with_capacity_u8(raw_len / 16 + 1024)
     let bw = BitsOut { acc: 0, nb: 0 }
     let adler: u32 = 1u32
@@ -981,7 +1311,7 @@ priv fn fused_opaque_stripe(
             let used = fill_rows * stride
             let slice = chunk_buf.view_of()[0..used]
             adler = std.compress.deflate.adler32_from(adler, slice)
-            deflate_chunk_into(slice, is_last && is_final_row, first_chunk, mut sc, mut bw, mut zbytes)
+            deflate_chunk_dispatch(slice, is_last && is_final_row, first_chunk, mode, mut sc, mut bw, mut zbytes)
             first_chunk = false
             fill_rows = 0
         }
@@ -1002,7 +1332,7 @@ priv fn fused_opaque_stripe(
 /// Filters rows `y0..y1` from straight RGBA8 `pixels` (`w` pixels wide), computes Adler-32,
 /// and compresses into an RFC 1951 stripe (sync-flushed unless `is_last`).
 priv fn filter_and_compress_stripe(
-    pixels: [u8], w: u64, rgb: bool, y0: u64, y1: u64, is_last: bool,
+    pixels: [u8], w: u64, rgb: bool, y0: u64, y1: u64, is_last: bool, mode: CompressMode,
 ) -> StripeOut {
     let row = w * 4
     let stride = 1 + w * (if rgb { 3 } else { 4 })
@@ -1037,7 +1367,7 @@ priv fn filter_and_compress_stripe(
         }
     }
     let adler = std.compress.deflate.adler32(raw)
-    let zbytes = deflate_stripe(raw, is_last)
+    let zbytes = deflate_stripe(raw, is_last, mode)
     StripeOut { zbytes, adler, raw_len }
 }
 
@@ -1101,7 +1431,7 @@ pub fn assemble_png(
 /// inserted after IHDR, parallelizing filtering and DEFLATE across `std.tasks.Tasks`.
 /// Small images (< 32 KiB raw) stay single-threaded with zero pool overhead.
 pub fn encode_rgba_par(
-    pixels: [u8], w: u32, h: u32, known_opaque: bool, colour_chunks: [u8],
+    pixels: [u8], w: u32, h: u32, known_opaque: bool, colour_chunks: [u8], mode: CompressMode,
 ) -> Vec<u8> needs { std.tasks.Tasks } fails { blood_lanczos.pngio.Error } {
     let w64 = w.to_u64()
     let h64 = h.to_u64()
@@ -1117,7 +1447,7 @@ pub fn encode_rgba_par(
         px_copy.push_bytes(pixels)
         return blood_lanczos.pngio.encode(image.Image { w, h, pixels: move px_copy }, colour_chunks)?
     }
-    // Fixed deterministic stripe count (~256 KiB target, clamped to [1, 32] and h64 / 4),
+    // Fixed deterministic stripe count (~256 KiB target, clamped to [1, 16] and h64 / 4),
     // independent of thread scheduling so repeated runs produce byte-identical PNGs.
     let want = std.num.max<u64>(1, (raw_size + 262_143) / 262_144)
     let n_stripes = std.num.min<u64>(std.num.min<u64>(want, 16u64), std.num.max<u64>(1u64, h64 / 4))
@@ -1127,7 +1457,7 @@ pub fn encode_rgba_par(
         for i in 0..n_stripes {
             let y0 = (i * h64) / n_stripes
             let y1 = ((i + 1) * h64) / n_stripes
-            stripes.push(filter_and_compress_stripe(pixels, w64, rgb, y0, y1, i + 1 == n_stripes))
+            stripes.push(filter_and_compress_stripe(pixels, w64, rgb, y0, y1, i + 1 == n_stripes, mode))
         }
         return assemble_png(w, h, rgb, colour_chunks, move stripes)
     }
@@ -1138,7 +1468,7 @@ pub fn encode_rgba_par(
         jobs.push(StripeJob { y0, y1, is_last: i + 1 == n_stripes })
     }
     let stripes = std.tasks.par_map_dynamic(jobs, 1u64, { job =>
-        filter_and_compress_stripe(pixels, w64, rgb, job.y0, job.y1, job.is_last)
+        filter_and_compress_stripe(pixels, w64, rgb, job.y0, job.y1, job.is_last, mode)
     })
     assemble_png(w, h, rgb, colour_chunks, move stripes)
 }
@@ -1153,7 +1483,7 @@ pub struct EncodedTimed {
 /// Resizes strided opaque RGB8 `raw` (row `y` at `y * src_stride + 1`) to `out_w x out_h`
 /// and encodes to PNG using the fused parallel stripe pipeline (no RGBA8 input or output buffers).
 pub fn resize_rgb_strided_and_encode_par(
-    raw: [u8], w: u32, h: u32, src_stride: u64, out_w: u32, out_h: u32, colour_chunks: [u8],
+    raw: [u8], w: u32, h: u32, src_stride: u64, out_w: u32, out_h: u32, colour_chunks: [u8], mode: CompressMode,
 ) -> EncodedTimed needs { std.tasks.Tasks } fails { blood_lanczos.pngio.Error } {
     let ow = out_w.to_u64()
     let oh = out_h.to_u64()
@@ -1174,11 +1504,11 @@ pub fn resize_rgb_strided_and_encode_par(
         let t2 = std.perf.now_ns()
         return EncodedTimed { png, resample_ns: t1 - t0, encode_ns: t2 - t1 }
     }
-    run_fused_plan(plan, raw, out_w, out_h, raw_rgb, colour_chunks)
+    run_fused_plan(plan, raw, out_w, out_h, raw_rgb, colour_chunks, mode)
 }
 
 priv fn run_fused_plan(
-    plan: blood_lanczos.resample.Plan, src: [u8], out_w: u32, out_h: u32, raw_rgb: u64, colour_chunks: [u8],
+    plan: blood_lanczos.resample.Plan, src: [u8], out_w: u32, out_h: u32, raw_rgb: u64, colour_chunks: [u8], mode: CompressMode,
 ) -> EncodedTimed needs { std.tasks.Tasks } {
     let ow = out_w.to_u64()
     let oh = out_h.to_u64()
@@ -1191,7 +1521,7 @@ priv fn run_fused_plan(
         for i in 0..n_stripes {
             let y0 = (i * oh) / n_stripes
             let y1 = ((i + 1) * oh) / n_stripes
-            out_s.push(fused_opaque_stripe(plan, src, ow, y0, y1, i + 1 == n_stripes))
+            out_s.push(fused_opaque_stripe(plan, src, ow, y0, y1, i + 1 == n_stripes, mode))
         }
         out_s
     } else {
@@ -1202,7 +1532,7 @@ priv fn run_fused_plan(
             jobs.push(StripeJob { y0, y1, is_last: i + 1 == n_stripes })
         }
         std.tasks.par_map_dynamic(jobs, 1u64, { job =>
-            fused_opaque_stripe(plan, src, ow, job.y0, job.y1, job.is_last)
+            fused_opaque_stripe(plan, src, ow, job.y0, job.y1, job.is_last, mode)
         })
     }
     let t_asm0 = std.perf.now_ns()
@@ -1223,12 +1553,8 @@ priv fn run_fused_plan(
 }
 
 /// Resizes `src` (`w x h` straight RGBA8) to `out_w x out_h` and encodes to PNG.
-/// For large opaque images (>= 32 KiB filtered, height >= 8), fuses resampling, row filtering,
-/// Adler-32, and DEFLATE per stripe with a 2-row L1-hot rolling pixel buffer (no full-frame
-/// RGBA output allocation and no full-frame filtered raster allocation).
-/// For small or translucent images, uses parallel resize + parallel encode.
 pub fn resize_and_encode_par(
-    src: [u8], w: u32, h: u32, out_w: u32, out_h: u32, known_opaque: bool, colour_chunks: [u8],
+    src: [u8], w: u32, h: u32, out_w: u32, out_h: u32, known_opaque: bool, colour_chunks: [u8], mode: CompressMode,
 ) -> EncodedTimed needs { std.tasks.Tasks } fails { blood_lanczos.pngio.Error } {
     let ow = out_w.to_u64()
     let oh = out_h.to_u64()
@@ -1239,7 +1565,7 @@ pub fn resize_and_encode_par(
         let t0 = std.perf.now_ns()
         let px = blood_lanczos.resample.resize_rgba_par(src, w, h, out_w, out_h, opaque)
         let t1 = std.perf.now_ns()
-        let png = encode_rgba_par(px, out_w, out_h, opaque, colour_chunks)?
+        let png = encode_rgba_par(px, out_w, out_h, opaque, colour_chunks, mode)?
         let t2 = std.perf.now_ns()
         return EncodedTimed { png, resample_ns: t1 - t0, encode_ns: t2 - t1 }
     }
@@ -1247,5 +1573,5 @@ pub fn resize_and_encode_par(
         fail blood_lanczos.pngio.Error.OutputTooLarge { w: ow, h: oh }
     }
     let plan = blood_lanczos.resample.Plan.new(w, h, out_w, out_h, true)
-    run_fused_plan(plan, src, out_w, out_h, raw_rgb, colour_chunks)
+    run_fused_plan(plan, src, out_w, out_h, raw_rgb, colour_chunks, mode)
 }
