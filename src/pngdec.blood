@@ -786,6 +786,16 @@ pub fn unfilter_rgb_inplace_par(mut raw: [u8], w: u64, h: u64) -> bool needs { s
     true
 }
 
+priv fn be32(data: [u8], at: u64) -> u32 {
+    (data[at].to_u32() << 24) | (data[at + 1].to_u32() << 16) | (data[at + 2].to_u32() << 8) | data[at + 3].to_u32()
+}
+
+@derive(Copy)
+priv struct IdatSpan {
+    off: u64
+    len: u64
+}
+
 @derive(Copy)
 priv struct MultiIdatCursor {
     ci: u64
@@ -795,7 +805,7 @@ priv struct MultiIdatCursor {
 /// Reads `need` bytes across `spans` into `dst[0..need]` starting at `cur`, advancing `cur`.
 /// Returns false if fewer than `need` bytes remain across the IDAT spans.
 priv fn multi_idat_read_exact(
-    data: [u8], spans: [blood_lanczos.pngio.IdatSpan], mut cur: MultiIdatCursor, mut dst: [u8], need: u64,
+    data: [u8], spans: [IdatSpan], mut cur: MultiIdatCursor, mut dst: [u8], need: u64,
 ) -> bool {
     if need > dst.len() { return false }
     let written: u64 = 0
@@ -823,7 +833,7 @@ priv fn multi_idat_read_exact(
 /// block is compressed (so the caller falls back to `spill` + `inflate_into_exact`) or if the
 /// stream is malformed/truncated (so the caller reports `Corrupt`).
 priv fn try_inflate_stored_multi_idat(
-    data: [u8], spans: [blood_lanczos.pngio.IdatSpan], expected: u64, max_blocks: u64,
+    data: [u8], spans: [IdatSpan], expected: u64, max_blocks: u64,
 ) -> Option<Vec<u8>> {
     let cur = MultiIdatCursor { ci: 0, co: 0 }
     let hdr = [0u8; 3]
@@ -899,13 +909,43 @@ pub fn decode_fast(data: [u8], s: blood_lanczos.pngio.Scan) -> Decoded needs { s
         if expected > 268_435_456 {
             fail blood_lanczos.pngio.Error.InputTooLarge { w: s.w, h: s.h }
         }
-        if s.chunk_order_corrupt {
-            fail blood_lanczos.pngio.Error.Corrupt
+        // Record IDAT chunk spans in a single pass while validating chunk ordering
+        // (CRCs were verified by `pngio.scan`).
+        let spans: Vec<IdatSpan> = []
+        let idat_total: u64 = 0
+        let ended_idat = false
+        let at: u64 = 8
+        let ok_direct = true
+        while at < s.end {
+            let len = be32(data, at).to_u64()
+            let t: view [u8] = data[at + 4..at + 8]
+            let body_at = at + 8
+            at += 12 + len
+            if t.eq(b"IDAT") {
+                if ended_idat { fail blood_lanczos.pngio.Error.Corrupt }
+                spans.push(IdatSpan { off: body_at, len })
+                idat_total += len
+                if idat_total > 268_435_456 + 1_048_576 { fail blood_lanczos.pngio.Error.Corrupt }
+            } else if t.eq(b"IEND") {
+                if len != 0 { fail blood_lanczos.pngio.Error.Corrupt }
+                break
+            } else if t.eq(b"IHDR") {
+                // Already validated first.
+            } else {
+                if !spans.is_empty() { ended_idat = true }
+                // Any unknown critical chunk falls back to `image.png_decode` for exact error mapping.
+                if (t[0] & 0x20u8) == 0u8 && !t.eq(b"PLTE") {
+                    ok_direct = false
+                    break
+                }
+                if !spans.is_empty() && (t.eq(b"PLTE") || t.eq(b"tRNS")) {
+                    fail blood_lanczos.pngio.Error.Corrupt
+                }
+            }
         }
-        let spans = s.idat_spans.view_of()
-        if s.direct_ok && !spans.is_empty() {
+        if ok_direct && !spans.is_empty() {
             let direct_raw: Option<Vec<u8>> = if spans.len() > 1 {
-                try_inflate_stored_multi_idat(data, spans, expected, blood_lanczos.pngio.MAX_CHUNKS)
+                try_inflate_stored_multi_idat(data, spans.view_of(), expected, blood_lanczos.pngio.MAX_CHUNKS)
             } else {
                 .None
             }
@@ -914,7 +954,7 @@ pub fn decode_fast(data: [u8], s: blood_lanczos.pngio.Scan) -> Decoded needs { s
                 .None => {
                     let spill: Vec<u8> = []
                     if spans.len() > 1 {
-                        spill.reserve_u8(s.idat_total)
+                        spill.reserve_u8(idat_total)
                         for sp in spans {
                             spill.push_bytes(data[sp.off..sp.off + sp.len])
                         }
