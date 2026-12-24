@@ -310,114 +310,6 @@ pub fn wave8_rgb_up_paeth(
     unfilter_rgb_span(mut raw, r7, r6, x - 21, row_bytes, f7, true)
 }
 
-/// 8-row `u8x32` diagonal-wavefront in-place unfilter for any mix of `Up` (2), `Average` (3),
-/// and `Paeth` (4) RGB8 (`bpp == 3`) rows (`up_mask` bit `k` = Up, `avg_mask` bit `k` = Average,
-/// otherwise Paeth).
-priv fn wave8_rgb_up_avg_paeth(
-    mut raw: [u8], r0: u64, prev: u64, stride: u64, row_bytes: u64, up_mask: u8, avg_mask: u8,
-) {
-    let n = raw.len()
-    if row_bytes < 48 || (row_bytes % 3) != 0 || stride < row_bytes { return }
-    if r0 > n || prev > n || row_bytes > n - prev || row_bytes > n - r0 { return }
-    if stride > (n - r0 - row_bytes) / 7 { return }
-    let r1 = r0 + stride; let r2 = r1 + stride; let r3 = r2 + stride
-    let r4 = r3 + stride; let r5 = r4 + stride; let r6 = r5 + stride; let r7 = r6 + stride
-    let f0: u8 = if (up_mask & 1u8) != 0u8 { 2u8 } else if (avg_mask & 1u8) != 0u8 { 3u8 } else { 4u8 }
-    let f1: u8 = if (up_mask & 2u8) != 0u8 { 2u8 } else if (avg_mask & 2u8) != 0u8 { 3u8 } else { 4u8 }
-    let f2: u8 = if (up_mask & 4u8) != 0u8 { 2u8 } else if (avg_mask & 4u8) != 0u8 { 3u8 } else { 4u8 }
-    let f3: u8 = if (up_mask & 8u8) != 0u8 { 2u8 } else if (avg_mask & 8u8) != 0u8 { 3u8 } else { 4u8 }
-    let f4: u8 = if (up_mask & 16u8) != 0u8 { 2u8 } else if (avg_mask & 16u8) != 0u8 { 3u8 } else { 4u8 }
-    let f5: u8 = if (up_mask & 32u8) != 0u8 { 2u8 } else if (avg_mask & 32u8) != 0u8 { 3u8 } else { 4u8 }
-    let f6: u8 = if (up_mask & 64u8) != 0u8 { 2u8 } else if (avg_mask & 64u8) != 0u8 { 3u8 } else { 4u8 }
-    let f7: u8 = if (up_mask & 128u8) != 0u8 { 2u8 } else if (avg_mask & 128u8) != 0u8 { 3u8 } else { 4u8 }
-
-    unfilter_rgb_span(mut raw, r0, prev, 0, 21, f0, true)
-    unfilter_rgb_span(mut raw, r1, r0, 0, 18, f1, true)
-    unfilter_rgb_span(mut raw, r2, r1, 0, 15, f2, true)
-    unfilter_rgb_span(mut raw, r3, r2, 0, 12, f3, true)
-    unfilter_rgb_span(mut raw, r4, r3, 0, 9, f4, true)
-    unfilter_rgb_span(mut raw, r5, r4, 0, 6, f5, true)
-    unfilter_rgb_span(mut raw, r6, r5, 0, 3, f6, true)
-
-    let um = [false; 32]
-    let am = [false; 32]
-    for k in 0..8u64 {
-        let iu = ((up_mask >> k.to_u8()) & 1u8) != 0u8
-        let ia = ((avg_mask >> k.to_u8()) & 1u8) != 0u8
-        um[k * 4] = iu; um[k * 4 + 1] = iu; um[k * 4 + 2] = iu; um[k * 4 + 3] = iu
-        am[k * 4] = ia; am[k * 4 + 1] = ia; am[k * 4 + 2] = ia; am[k * 4 + 3] = ia
-    }
-    let is_up = std.simd.boolx32.from_array(um)
-    let is_avg = std.simd.boolx32.from_array(am)
-    let ones = std.simd.u8x32.splat(1u8)
-
-    let cur = pack_pair16(
-        pack_u32x4(load_rgb_u32(raw, r0 + 18), load_rgb_u32(raw, r1 + 15), load_rgb_u32(raw, r2 + 12), load_rgb_u32(raw, r3 + 9)),
-        pack_u32x4(load_rgb_u32(raw, r4 + 6), load_rgb_u32(raw, r5 + 3), load_rgb_u32(raw, r6), 0u32),
-    )
-    let diag = pack_pair16(
-        pack_u32x4(load_rgb_u32(raw, prev + 18), load_rgb_u32(raw, r0 + 15), load_rgb_u32(raw, r1 + 12), load_rgb_u32(raw, r2 + 9)),
-        pack_u32x4(load_rgb_u32(raw, r3 + 6), load_rgb_u32(raw, r4 + 3), load_rgb_u32(raw, r5), 0u32),
-    )
-
-    let exp_sh = std.simd.u8x32.from_array([
-        0, 1, 2, 16, 3, 4, 5, 16, 6, 7, 8, 16, 9, 10, 11, 16,
-        0, 1, 2, 16, 3, 4, 5, 16, 6, 7, 8, 16, 9, 10, 11, 16,
-    ])
-    let exp16 = std.simd.u8x16.from_array([0, 1, 2, 16, 3, 4, 5, 16, 6, 7, 8, 16, 9, 10, 11, 16])
-    let x: u64 = 21
-    let lim = row_bytes - 16
-    let rlim = n - 16
-    while x <= lim && prev + x <= rlim && r7 + x - 21 <= rlim && r0 + x <= rlim {
-        let u16 = std.simd.u8x16.swizzle(std.simd.u8x16.load(raw, prev + x), exp16)
-        let up_pair = pack_pair16(u16, u16)
-        let p0 = std.simd.u8x32.swizzle(pack_pair16(std.simd.u8x16.load(raw, r0 + x), std.simd.u8x16.load(raw, r4 + x - 12)), exp_sh)
-        let p1 = std.simd.u8x32.swizzle(pack_pair16(std.simd.u8x16.load(raw, r1 + x - 3), std.simd.u8x16.load(raw, r5 + x - 15)), exp_sh)
-        let p2 = std.simd.u8x32.swizzle(pack_pair16(std.simd.u8x16.load(raw, r2 + x - 6), std.simd.u8x16.load(raw, r6 + x - 18)), exp_sh)
-        let p3 = std.simd.u8x32.swizzle(pack_pair16(std.simd.u8x16.load(raw, r3 + x - 9), std.simd.u8x16.load(raw, r7 + x - 21)), exp_sh)
-        let (d0, d1, d2, d3) = transpose_4x4(p0, p1, p2, p3)
-
-        let up0 = std.simd.u8x32.alignr(std.simd.u8x32.alignr(up_pair, up_pair, 4u32), cur, 28u32)
-        let av0 = std.simd.u8x32.wrapping_add(cur & up0, (cur ^ up0) >> ones)
-        let pr0 = std.simd.u8x32.select(is_up, up0, std.simd.u8x32.select(is_avg, av0, image.png.paeth32(cur, up0, diag)))
-        let o0 = std.simd.u8x32.wrapping_add(pr0, d0)
-
-        let up1 = std.simd.u8x32.alignr(std.simd.u8x32.alignr(up_pair, up_pair, 8u32), o0, 28u32)
-        let av1 = std.simd.u8x32.wrapping_add(o0 & up1, (o0 ^ up1) >> ones)
-        let pr1 = std.simd.u8x32.select(is_up, up1, std.simd.u8x32.select(is_avg, av1, image.png.paeth32(o0, up1, up0)))
-        let o1 = std.simd.u8x32.wrapping_add(pr1, d1)
-
-        let up2 = std.simd.u8x32.alignr(std.simd.u8x32.alignr(up_pair, up_pair, 12u32), o1, 28u32)
-        let av2 = std.simd.u8x32.wrapping_add(o1 & up2, (o1 ^ up2) >> ones)
-        let pr2 = std.simd.u8x32.select(is_up, up2, std.simd.u8x32.select(is_avg, av2, image.png.paeth32(o1, up2, up1)))
-        let o2 = std.simd.u8x32.wrapping_add(pr2, d2)
-
-        let up3 = std.simd.u8x32.alignr(up_pair, o2, 28u32)
-        let av3 = std.simd.u8x32.wrapping_add(o2 & up3, (o2 ^ up3) >> ones)
-        let pr3 = std.simd.u8x32.select(is_up, up3, std.simd.u8x32.select(is_avg, av3, image.png.paeth32(o2, up3, up2)))
-        let o3 = std.simd.u8x32.wrapping_add(pr3, d3)
-
-        diag = up3
-        cur = o3
-
-        let (w0, w1, w2, w3) = transpose_4x4(o0, o1, o2, o3)
-        store_pair12(mut raw, r0 + x, r4 + x - 12, w0)
-        store_pair12(mut raw, r1 + x - 3, r5 + x - 15, w1)
-        store_pair12(mut raw, r2 + x - 6, r6 + x - 18, w2)
-        store_pair12(mut raw, r3 + x - 9, r7 + x - 21, w3)
-        x += 12
-    }
-
-    unfilter_rgb_span(mut raw, r0, prev, x, row_bytes, f0, true)
-    unfilter_rgb_span(mut raw, r1, r0, x - 3, row_bytes, f1, true)
-    unfilter_rgb_span(mut raw, r2, r1, x - 6, row_bytes, f2, true)
-    unfilter_rgb_span(mut raw, r3, r2, x - 9, row_bytes, f3, true)
-    unfilter_rgb_span(mut raw, r4, r3, x - 12, row_bytes, f4, true)
-    unfilter_rgb_span(mut raw, r5, r4, x - 15, row_bytes, f5, true)
-    unfilter_rgb_span(mut raw, r6, r5, x - 18, row_bytes, f6, true)
-    unfilter_rgb_span(mut raw, r7, r6, x - 21, row_bytes, f7, true)
-}
-
 /// 4-row `u8x16` diagonal-wavefront in-place unfilter for any mix of `Up` (2) and `Paeth` (4)
 /// RGB8 (`bpp == 3`) rows (`up_mask` bit `k` is 1 for `Up`, 0 for `Paeth`).
 priv fn wave4_rgb_up_paeth(
@@ -649,16 +541,13 @@ priv fn unfilter_rgb_range(
         let f = raw[base]
         if f > 4u8 { return false }
         let has_up = y > y_start || has_prev_above_start
-        // 8-row mixed Up (2) / Average (3) / Paeth (4) AVX2 diagonal wavefront.
-        if has_up && y_end - y >= 8 && row_bytes >= 48 && f >= 2u8 {
+        // 8-row mixed Up (2) / Paeth (4) AVX2 diagonal wavefront.
+        if has_up && y_end - y >= 8 && row_bytes >= 48 && (f == 2u8 || f == 4u8) {
             let up_mask: u8 = 0u8
-            let avg_mask: u8 = 0u8
             let ok = for k in 0..8u64 {
                 let fk = raw[base + k * stride]
                 if fk == 2u8 {
                     up_mask |= 1u8 << k.to_u8()
-                } else if fk == 3u8 {
-                    avg_mask |= 1u8 << k.to_u8()
                 } else if fk != 4u8 {
                     break false
                 }
@@ -669,15 +558,22 @@ priv fn unfilter_rgb_range(
                         let rb = base + k * stride + 1
                         unfilter_up_simd(mut raw, rb, rb - stride, row_bytes)
                     }
-                } else if avg_mask == 0xffu8 {
-                    image.png.wave8_rgb_avg(mut raw, base + 1, base + 1 - stride, stride, row_bytes)
-                } else if avg_mask == 0u8 && up_mask == 0u8 {
+                } else if up_mask == 0u8 {
                     image.png_wave8_rgb(mut raw, base + 1, base + 1 - stride, stride, row_bytes, 4u8)
-                } else if avg_mask == 0u8 {
-                    wave8_rgb_up_paeth(mut raw, base + 1, base + 1 - stride, stride, row_bytes, up_mask)
                 } else {
-                    wave8_rgb_up_avg_paeth(mut raw, base + 1, base + 1 - stride, stride, row_bytes, up_mask, avg_mask)
+                    wave8_rgb_up_paeth(mut raw, base + 1, base + 1 - stride, stride, row_bytes, up_mask)
                 }
+                y += 8
+                continue
+            }
+        }
+        // 8-row pure Average (3) wavefront from pkg/image.
+        if has_up && y_end - y >= 8 && row_bytes >= 48 && f == 3u8 {
+            let all3 = for k in 1..8u64 {
+                if raw[base + k * stride] != 3u8 { break false }
+            } else { true }
+            if all3 {
+                image.png.wave8_rgb_avg(mut raw, base + 1, base + 1 - stride, stride, row_bytes)
                 y += 8
                 continue
             }
