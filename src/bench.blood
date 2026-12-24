@@ -1,0 +1,183 @@
+/// Micro-benchmarks (`blood bench`): PNG decode, Lanczos3 resample and PNG encode, timed
+/// separately on deterministic synthetic images built in memory (no files, no services).
+///
+/// Images: a 1920x1080 opaque photo-like picture (smooth gradients, a few hard edges, noise)
+/// and a 512x512 one with soft and fully transparent regions, so the alpha paths run too.
+/// Building the inputs happens before `b.step()` and is not timed. Each bench returns a digest of
+/// its last result (independent of the iteration count), so `blood bench --compare` also checks
+/// that two builds produce the same output.
+namespace blood_lanczos.bench
+
+/// A deterministic photo-like straight-alpha RGBA8 image, `w` x `h`. With `alpha` set, the
+/// alpha channel falls off from the centre (opaque middle, soft ring, transparent corners).
+priv fn photo(w: u32, h: u32, alpha: bool) -> image.Image {
+    let iw = w.to_u64()
+    let ih = h.to_u64()
+    let px = Vec.zeroed_u8(iw * ih * 4)
+    let seed: u32 = 0x1234_5678
+    for y in 0..ih {
+        let fy = y.to_f64() / ih.to_f64()
+        for x in 0..iw {
+            let fx = x.to_f64() / iw.to_f64()
+            seed = xorshift(seed)
+            let noise = (seed >> 24).to_f64() / 255.0 * 24.0 - 12.0
+            let edge = if (x / 97 + y / 61) % 2 == 0 { 30.0 } else { 0.0 }
+            let r = 128.0 + 90.0 * std.f64.sin(fx * 7.0 + fy * 3.0) + noise + edge
+            let g = 120.0 + 80.0 * std.f64.cos(fx * 4.0 - fy * 9.0) + noise
+            let bl = 100.0 + 70.0 * std.f64.sin((fx + fy) * 11.0) + noise - edge
+            let o = (y * iw + x) * 4
+            px[o] = channel(r)
+            px[o + 1] = channel(g)
+            px[o + 2] = channel(bl)
+            px[o + 3] = if alpha { alpha_at(fx, fy) } else { 255 }
+        }
+    }
+    image.Image { w, h, pixels: move px }
+}
+
+priv fn xorshift(s: u32) -> u32 {
+    let a = s ^ (s << 13)
+    let b = a ^ (a >> 17)
+    b ^ (b << 5)
+}
+
+priv fn channel(v: f64) -> u8 {
+    std.f64.clamp(v, 0.0, 255.0).to_u8()
+}
+
+priv fn alpha_at(fx: f64, fy: f64) -> u8 {
+    let dx = fx - 0.5
+    let dy = fy - 0.5
+    let d = std.f64.sqrt(dx * dx + dy * dy)
+    if d < 0.3 { 255 } else if d > 0.55 { 0 } else { channel((0.55 - d) / 0.25 * 255.0) }
+}
+
+priv fn frame() -> image.Image {
+    photo(1920, 1080, false)
+}
+
+priv fn icon() -> image.Image {
+    photo(512, 512, true)
+}
+
+/// A cheap checksum of a pixel buffer (its length, every 61st byte and the last one, mixed
+/// FNV-1a style), so the work cannot be dropped and two builds' outputs can be compared.
+@overflow(wrap)
+priv fn digest(px: [u8]) -> u64 {
+    let n = px.len()
+    let h: u64 = 0xcbf2_9ce4_8422_2325 ^ n
+    let i: u64 = 0
+    while i < n {
+        h = (h ^ px[i].to_u64()) * 0x0000_0100_0000_01b3
+        i += 61
+    }
+    if n > 0 { h = (h ^ px[n - 1].to_u64()) * 0x0000_0100_0000_01b3 }
+    h
+}
+
+/// Resizes `img` to `ow` x `oh` once per step.
+priv fn run_resize(mut b: std.perf.Bencher, img: image.Image, ow: u32, oh: u32) -> u64 {
+    b.set_bytes_per_iter(img.pixels.len())
+    let acc: u64 = 0
+    while b.step() {
+        let out = blood_lanczos.resample.resize_rgba(img.pixels, img.w, img.h, ow, oh)
+        acc = digest(out)
+    }
+    acc
+}
+
+/// Encodes `img` once per step (0 if the encoder refuses it, which it should not).
+priv fn run_encode(mut b: std.perf.Bencher, img: image.Image) -> u64 {
+    b.set_bytes_per_iter(img.pixels.len())
+    let acc: u64 = 0
+    while b.step() {
+        let png = image.png_encode(img) ?? []
+        acc = png.len()
+    }
+    acc
+}
+
+/// Decodes `png` once per step (0 if the decoder refuses it, which it should not).
+priv fn run_decode(mut b: std.perf.Bencher, png: [u8]) -> u64 {
+    b.set_bytes_per_iter(png.len())
+    let acc: u64 = 0
+    while b.step() {
+        let n = match try image.png_decode(png, image.Caps.default(), .Libpng) {
+            .Ok(img) => digest(img.pixels),
+            .Err(_) => 0,
+        }
+        acc = n
+    }
+    acc
+}
+
+/// Encoded PNG bytes of `img` (empty if the encoder refuses it).
+priv fn encoded(img: image.Image) -> Vec<u8> {
+    image.png_encode(img) ?? []
+}
+
+/// PNG decode of an opaque 1920x1080 image (encoded by `image.png_encode`, so RGB8).
+pub fn bench_decode_1080p(mut b: std.perf.Bencher) -> u64 {
+    let png = encoded(frame())
+    run_decode(mut b, png)
+}
+
+/// PNG decode of a 512x512 image with alpha (RGBA8).
+pub fn bench_decode_512_alpha(mut b: std.perf.Bencher) -> u64 {
+    let png = encoded(icon())
+    run_decode(mut b, png)
+}
+
+/// Lanczos3 1920x1080 -> 3840x2160 (x2).
+pub fn bench_resample_1080p_x2(mut b: std.perf.Bencher) -> u64 {
+    run_resize(mut b, frame(), 3840, 2160)
+}
+
+/// Lanczos3 1920x1080 -> 960x540 (/2).
+pub fn bench_resample_1080p_div2(mut b: std.perf.Bencher) -> u64 {
+    run_resize(mut b, frame(), 960, 540)
+}
+
+/// Lanczos3 1920x1080 -> 480x270 (/4).
+pub fn bench_resample_1080p_div4(mut b: std.perf.Bencher) -> u64 {
+    run_resize(mut b, frame(), 480, 270)
+}
+
+/// Lanczos3 512x512 (alpha) -> 1024x1024 (x2).
+pub fn bench_resample_512_x2(mut b: std.perf.Bencher) -> u64 {
+    run_resize(mut b, icon(), 1024, 1024)
+}
+
+/// Lanczos3 512x512 (alpha) -> 2048x2048 (x4).
+pub fn bench_resample_512_x4(mut b: std.perf.Bencher) -> u64 {
+    run_resize(mut b, icon(), 2048, 2048)
+}
+
+/// Lanczos3 512x512 (alpha) -> 256x256 (/2).
+pub fn bench_resample_512_div2(mut b: std.perf.Bencher) -> u64 {
+    run_resize(mut b, icon(), 256, 256)
+}
+
+/// Lanczos3 512x512 (alpha) -> 128x128 (/4).
+pub fn bench_resample_512_div4(mut b: std.perf.Bencher) -> u64 {
+    run_resize(mut b, icon(), 128, 128)
+}
+
+/// PNG encode of the 1920x1080 frame itself (opaque, so RGB8).
+pub fn bench_encode_1080p(mut b: std.perf.Bencher) -> u64 {
+    run_encode(mut b, frame())
+}
+
+/// PNG encode of a resize result: the 1920x1080 frame at /2 (960x540, opaque).
+pub fn bench_encode_1080p_div2_result(mut b: std.perf.Bencher) -> u64 {
+    let src = frame()
+    let px = blood_lanczos.resample.resize_rgba(src.pixels, src.w, src.h, 960, 540)
+    run_encode(mut b, image.Image { w: 960, h: 540, pixels: move px })
+}
+
+/// PNG encode of a resize result: the 512x512 alpha image at x2 (1024x1024, RGBA8).
+pub fn bench_encode_512_x2_result(mut b: std.perf.Bencher) -> u64 {
+    let src = icon()
+    let px = blood_lanczos.resample.resize_rgba(src.pixels, src.w, src.h, 1024, 1024)
+    run_encode(mut b, image.Image { w: 1024, h: 1024, pixels: move px })
+}
