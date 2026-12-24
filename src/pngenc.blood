@@ -1167,6 +1167,68 @@ priv fn paeth_scalar(a: i32, b: i32, c: i32) -> u8 {
     if da <= db && da <= dc { a.to_u8() } else if db <= dc { b.to_u8() } else { c.to_u8() }
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn accum32_rgb_delta(acc: simd<u16, 16>, delta: simd<u8, 32>, mask: simd<u8, 32>) -> simd<u16, 16> {
+    let mag = std.simd.u8x32.min(delta, std.simd.u8x32.splat(0u8) - delta) & mask
+    let tmp = [0u8; 32]
+    std.simd.u8x32.store(mag, mut tmp, 0)
+    let w = std.simd.u16x16.load(tmp, 0)
+    acc + (w & std.simd.u16x16.splat(255u16)) + (w >> std.simd.u16x16.splat(8u16))
+}
+
+/// Byte-subsampled 5-filter scorer for RGB8 rows stored as RGBA8 (LastPNG `row_ops.rs` / fpnge):
+/// scores one 32-byte block every 256 bytes (1/8 of row bytes) instead of the entire row.
+@overflow(wrap)
+priv fn select_rgb_filter_sampled(cur: [u8], up: [u8]) -> u8 {
+    let n = cur.len()
+    if n < 256 || up.len() < n { return 4u8 }
+    let m32 = std.simd.u8x32.from_array([
+        255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0,
+        255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0,
+    ])
+    let ones = std.simd.u8x32.splat(1u8)
+    let zerou = std.simd.u16x16.splat(0u16)
+    let t0 = zerou; let t1 = zerou; let t2 = zerou; let t3 = zerou; let t4 = zerou
+    let totals = [0u32; 5]
+    let lim = n - 32
+    let i: u64 = 16
+    let samples: u64 = 0
+    while i <= lim {
+        let x = std.simd.u8x32.load(cur, i)
+        let u = std.simd.u8x32.load(up, i)
+        let l = std.simd.u8x32.load(cur, i - 4)
+        let d = std.simd.u8x32.load(up, i - 4)
+        let avg = (l & u) + ((l ^ u) >> ones)
+        t0 = accum32_rgb_delta(t0, x, m32)
+        t1 = accum32_rgb_delta(t1, std.simd.u8x32.wrapping_sub(x, l), m32)
+        t2 = accum32_rgb_delta(t2, std.simd.u8x32.wrapping_sub(x, u), m32)
+        t3 = accum32_rgb_delta(t3, std.simd.u8x32.wrapping_sub(x, avg), m32)
+        t4 = accum32_rgb_delta(t4, std.simd.u8x32.wrapping_sub(x, image.png.paeth32(l, u, d)), m32)
+        samples += 1
+        if samples == 200 {
+            totals[0] += image.png.sum_u16x16(t0)
+            totals[1] += image.png.sum_u16x16(t1)
+            totals[2] += image.png.sum_u16x16(t2)
+            totals[3] += image.png.sum_u16x16(t3)
+            totals[4] += image.png.sum_u16x16(t4)
+            t0 = zerou; t1 = zerou; t2 = zerou; t3 = zerou; t4 = zerou
+            samples = 0
+        }
+        i += 256
+    }
+    totals[0] += image.png.sum_u16x16(t0)
+    totals[1] += image.png.sum_u16x16(t1)
+    totals[2] += image.png.sum_u16x16(t2)
+    totals[3] += image.png.sum_u16x16(t3)
+    totals[4] += image.png.sum_u16x16(t4)
+    let best: u8 = 0u8
+    for f in 1..5u8 {
+        if totals[f.to_u64()] < totals[best.to_u64()] { best = f }
+    }
+    best
+}
+
 /// Emits one RGB8 PNG filtered row straight from RGBA8 `cur` and `up` using a single known
 /// `filter` (`0..=4`), avoiding 5-filter scoring on rows between sampled rows.
 /// Reuses `image.png.filter_rgb_bulk_*` for the SIMD interior.
@@ -1294,7 +1356,12 @@ priv fn fused_opaque_stripe(
             } else {
                 let dst = chunk_buf.slice_mut(off, off + stride)
                 if need_score || (dy & 7u64) == 0u64 {
-                    hint = image.png.filter_row_hint(cur, up, true, hint, mut dst)
+                    if cur.len() >= 256 {
+                        hint = select_rgb_filter_sampled(cur, up)
+                        filter_rgb_direct(cur, up, hint, mut dst)
+                    } else {
+                        hint = image.png.filter_row_hint(cur, up, true, hint, mut dst)
+                    }
                     need_score = false
                 } else {
                     filter_rgb_direct(cur, up, hint, mut dst)
@@ -1355,7 +1422,12 @@ priv fn filter_and_compress_stripe(
             }
             let dst = raw.slice_mut(dy * stride, (dy + 1) * stride)
             if !rgb || need_score || (dy & 7u64) == 0u64 {
-                hint = image.png.filter_row_hint(cur, up, rgb, hint, mut dst)
+                if rgb && cur.len() >= 256 {
+                    hint = select_rgb_filter_sampled(cur, up)
+                    filter_rgb_direct(cur, up, hint, mut dst)
+                } else {
+                    hint = image.png.filter_row_hint(cur, up, rgb, hint, mut dst)
+                }
                 need_score = false
             } else {
                 filter_rgb_direct(cur, up, hint, mut dst)
