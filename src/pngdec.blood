@@ -965,16 +965,8 @@ pub fn decode_fast(data: [u8], s: blood_lanczos.pngio.Scan) -> Decoded needs { s
                     } else {
                         spill.view_of()
                     }
-                    let soa: Option<Vec<u8>> = if expected >= 4_096 && zbytes.len() * 100 >= expected * 30 {
-                        image.png.try_soa_zlib_inflate_cap(zbytes, expected, blood_lanczos.pngio.MAX_CHUNKS, expected)
-                    } else {
-                        .None
-                    }
-                    match move soa {
-                        .Some(r) => r,
-                        .None => std.compress.deflate.inflate_into_exact(zbytes, expected, blood_lanczos.pngio.MAX_CHUNKS) catch {
-                            _ => fail blood_lanczos.pngio.Error.Corrupt,
-                        },
+                    std.compress.deflate.inflate_into_exact(zbytes, expected, blood_lanczos.pngio.MAX_CHUNKS) catch {
+                        _ => fail blood_lanczos.pngio.Error.Corrupt,
                     }
                 },
             }
