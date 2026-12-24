@@ -37,10 +37,17 @@ pub fn convert(req: cli.Request) -> Timing needs { std.sys.Fs, std.tasks.Tasks }
     let out_h = cli.scaled(info.h, req.factor)
     pngio.check_output(out_w, out_h)?
     let t0 = std.perf.now_ns()
-    let src = pngio.decode(bytes, info)?
+    let decoded = pngdec.decode_fast(bytes, info)?
     let t1 = std.perf.now_ns()
-    let known_opaque = (info.color == 0 || info.color == 2) && !info.has_trns
-    let enc = pngenc.resize_and_encode_par(src.pixels, src.w, src.h, out_w.to_u32(), out_h.to_u32(), known_opaque, info.colour_chunks)?
+    let enc = match move decoded {
+        .RgbStrided { w, h, stride, raw } => {
+            pngenc.resize_rgb_strided_and_encode_par(raw, w, h, stride, out_w.to_u32(), out_h.to_u32(), info.colour_chunks)?
+        },
+        .Rgba { w, h, pixels } => {
+            let known_opaque = (info.color == 0 || info.color == 2) && !info.has_trns
+            pngenc.resize_and_encode_par(pixels, w, h, out_w.to_u32(), out_h.to_u32(), known_opaque, info.colour_chunks)?
+        },
+    }
     let t3 = std.perf.now_ns()
     pngio.write(req.output, enc.png)?
     let t4 = std.perf.now_ns()

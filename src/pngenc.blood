@@ -1096,32 +1096,39 @@ pub struct EncodedTimed {
     pub encode_ns: u64
 }
 
-/// Resizes `src` (`w x h` straight RGBA8) to `out_w x out_h` and encodes to PNG.
-/// For large opaque images (>= 32 KiB filtered, height >= 8), fuses resampling, row filtering,
-/// Adler-32, and DEFLATE per stripe with a 2-row L1-hot rolling pixel buffer (no full-frame
-/// RGBA output allocation and no full-frame filtered raster allocation).
-/// For small or translucent images, uses parallel resize + parallel encode.
-pub fn resize_and_encode_par(
-    src: [u8], w: u32, h: u32, out_w: u32, out_h: u32, known_opaque: bool, colour_chunks: [u8],
+/// Resizes strided opaque RGB8 `raw` (row `y` at `y * src_stride + 1`) to `out_w x out_h`
+/// and encodes to PNG using the fused parallel stripe pipeline (no RGBA8 input or output buffers).
+pub fn resize_rgb_strided_and_encode_par(
+    raw: [u8], w: u32, h: u32, src_stride: u64, out_w: u32, out_h: u32, colour_chunks: [u8],
 ) -> EncodedTimed needs { std.tasks.Tasks } fails { blood_lanczos.pngio.Error } {
     let ow = out_w.to_u64()
     let oh = out_h.to_u64()
-    let stride_rgb = 1 + ow * 3
-    let raw_rgb = stride_rgb * oh
-    let opaque = known_opaque || blood_lanczos.resample.opaque_fast(src)
-    if !opaque || raw_rgb < 32_768 || oh < 8 {
-        let t0 = std.perf.now_ns()
-        let px = blood_lanczos.resample.resize_rgba_par(src, w, h, out_w, out_h, opaque)
-        let t1 = std.perf.now_ns()
-        let png = encode_rgba_par(px, out_w, out_h, opaque, colour_chunks)?
-        let t2 = std.perf.now_ns()
-        return EncodedTimed { png, resample_ns: t1 - t0, encode_ns: t2 - t1 }
-    }
+    let raw_rgb = (1 + ow * 3) * oh
     if ow * oh > blood_lanczos.pngio.MAX_OUTPUT_PIXELS || oh * (1 + ow * 4) > blood_lanczos.pngio.MAX_OUTPUT_ROW_BYTES {
         fail blood_lanczos.pngio.Error.OutputTooLarge { w: ow, h: oh }
     }
+    let plan = blood_lanczos.resample.Plan.new_rgb_strided(w, h, src_stride, out_w, out_h)
+    if raw_rgb < 32_768 || oh < 8 {
+        let t0 = std.perf.now_ns()
+        let out_px = Vec.zeroed_u8(ow * oh * 4)
+        let row_bytes = ow * 4
+        plan.render_rows_pairs(raw, 0, oh, { oy, cur, _ =>
+            let _ = std.slice.copy_bytes(mut out_px.slice_mut(oy * row_bytes, (oy + 1) * row_bytes), cur)
+        })
+        let t1 = std.perf.now_ns()
+        let png = blood_lanczos.pngio.encode(image.Image { w: out_w, h: out_h, pixels: move out_px }, colour_chunks)?
+        let t2 = std.perf.now_ns()
+        return EncodedTimed { png, resample_ns: t1 - t0, encode_ns: t2 - t1 }
+    }
+    run_fused_plan(plan, raw, out_w, out_h, raw_rgb, colour_chunks)
+}
+
+priv fn run_fused_plan(
+    plan: blood_lanczos.resample.Plan, src: [u8], out_w: u32, out_h: u32, raw_rgb: u64, colour_chunks: [u8],
+) -> EncodedTimed needs { std.tasks.Tasks } {
+    let ow = out_w.to_u64()
+    let oh = out_h.to_u64()
     let t_all0 = std.perf.now_ns()
-    let plan = blood_lanczos.resample.Plan.new(w, h, out_w, out_h, true)
     let want = std.num.max<u64>(1, (raw_rgb + 262_143) / 262_144)
     let n_stripes = std.num.min<u64>(std.num.min<u64>(want, 32u64), std.num.max<u64>(1u64, oh / 4))
     let threads = std.tasks.Tasks.width()
@@ -1159,4 +1166,32 @@ pub fn resize_and_encode_par(
     let rs_wall = if tot_sum > 0 { (par_wall * rs_sum) / tot_sum } else { par_wall / 2 }
     let enc_wall = (par_wall - rs_wall) + asm_wall
     EncodedTimed { png, resample_ns: rs_wall, encode_ns: enc_wall }
+}
+
+/// Resizes `src` (`w x h` straight RGBA8) to `out_w x out_h` and encodes to PNG.
+/// For large opaque images (>= 32 KiB filtered, height >= 8), fuses resampling, row filtering,
+/// Adler-32, and DEFLATE per stripe with a 2-row L1-hot rolling pixel buffer (no full-frame
+/// RGBA output allocation and no full-frame filtered raster allocation).
+/// For small or translucent images, uses parallel resize + parallel encode.
+pub fn resize_and_encode_par(
+    src: [u8], w: u32, h: u32, out_w: u32, out_h: u32, known_opaque: bool, colour_chunks: [u8],
+) -> EncodedTimed needs { std.tasks.Tasks } fails { blood_lanczos.pngio.Error } {
+    let ow = out_w.to_u64()
+    let oh = out_h.to_u64()
+    let stride_rgb = 1 + ow * 3
+    let raw_rgb = stride_rgb * oh
+    let opaque = known_opaque || blood_lanczos.resample.opaque_fast(src)
+    if !opaque || raw_rgb < 32_768 || oh < 8 {
+        let t0 = std.perf.now_ns()
+        let px = blood_lanczos.resample.resize_rgba_par(src, w, h, out_w, out_h, opaque)
+        let t1 = std.perf.now_ns()
+        let png = encode_rgba_par(px, out_w, out_h, opaque, colour_chunks)?
+        let t2 = std.perf.now_ns()
+        return EncodedTimed { png, resample_ns: t1 - t0, encode_ns: t2 - t1 }
+    }
+    if ow * oh > blood_lanczos.pngio.MAX_OUTPUT_PIXELS || oh * (1 + ow * 4) > blood_lanczos.pngio.MAX_OUTPUT_ROW_BYTES {
+        fail blood_lanczos.pngio.Error.OutputTooLarge { w: ow, h: oh }
+    }
+    let plan = blood_lanczos.resample.Plan.new(w, h, out_w, out_h, true)
+    run_fused_plan(plan, src, out_w, out_h, raw_rgb, colour_chunks)
 }

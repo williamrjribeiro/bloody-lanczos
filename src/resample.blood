@@ -175,6 +175,41 @@ priv fn widen16_hi(v: simd<u8, 16>) -> simd<f32, 8> {
     ]))
 }
 
+/// Widens one opaque RGB8 source row (`w` pixels = `3 * w` bytes starting at `src[at ..]`)
+/// directly into `dst[dst_at ..]` as f32 RGBA (alpha lane = 255.0), writing 4 zero padding
+/// floats at `dst_at + w * 4` when space allows. Avoids RGB8 -> RGBA8 expansion during decode.
+priv fn widen_rgb_row_simd(src: [u8], at: u64, w: u64, mut dst: [f32], dst_at: u64) {
+    let sbytes = w * 3
+    let dfloats = w * 4
+    if at > src.len() || sbytes > src.len() - at || dst_at > dst.len() || dfloats > dst.len() - dst_at {
+        return
+    }
+    let sh = std.simd.u8x16.from_array([0, 1, 2, 16, 3, 4, 5, 16, 6, 7, 8, 16, 9, 10, 11, 16])
+    let x: u64 = 0
+    if src.len() >= 16 && at <= src.len() - 16 {
+        let max_s = src.len() - 16
+        while x + 4 <= w && at + x * 3 <= max_s {
+            let v = std.simd.u8x16.swizzle(std.simd.u8x16.load(src, at + x * 3), sh)
+            let dp = dst_at + x * 4
+            std.simd.f32x8.store_slice(widen16_lo(v), mut dst, dp)
+            std.simd.f32x8.store_slice(widen16_hi(v), mut dst, dp + 8)
+            x += 4
+        }
+    }
+    while x < w {
+        let sp = at + x * 3
+        let dp = dst_at + x * 4
+        dst[dp] = src[sp].to_f32()
+        dst[dp + 1] = src[sp + 1].to_f32()
+        dst[dp + 2] = src[sp + 2].to_f32()
+        dst[dp + 3] = 255.0f32
+        x += 1
+    }
+    if dst_at + dfloats + 4 <= dst.len() {
+        std.simd.f32x4.store_slice(std.simd.f32x4.splat(0.0f32), mut dst, dst_at + dfloats)
+    }
+}
+
 /// Premultiplies one source row (`w` pixels starting at byte `at`) into `dst` from float index
 /// `dst_at`, as f32 (`c * a / 255`, unrounded; alpha kept as is). Writes 4 zero padding floats
 /// at `dst_at + w * 4` when space allows (for paired-tap horizontal reads).
@@ -704,6 +739,8 @@ priv fn vert_emit_row(
 }
 
 /// Precomputed two-axis Lanczos3 resampling plan, shareable across worker threads.
+/// When `src_rgb_stride == 0`, `src` is tightly packed RGBA8 (`iw * 4` bytes/row).
+/// When `src_rgb_stride > 0`, `src` is strided opaque RGB8 with row `y` at `y * src_rgb_stride + 1`.
 pub struct Plan {
     iw: u64
     ih: u64
@@ -712,12 +749,26 @@ pub struct Plan {
     need_h: bool
     need_v: bool
     opaque: bool
+    src_rgb_stride: u64
     htaps: Taps
     vtaps: Taps
 }
 
-/// Builds a shareable Lanczos3 plan for resizing `w x h` to `out_w x out_h`.
+/// Builds a shareable Lanczos3 plan for resizing packed RGBA8 `w x h` to `out_w x out_h`.
 pub fn Plan.new(w: u32, h: u32, out_w: u32, out_h: u32, opaque: bool) -> Plan
+    requires w > 0 && h > 0 && out_w > 0 && out_h > 0
+{
+    Plan.new_with_stride(w, h, out_w, out_h, opaque, 0)
+}
+
+/// Builds a shareable Lanczos3 plan for resizing strided opaque RGB8 (`y * stride + 1`).
+pub fn Plan.new_rgb_strided(w: u32, h: u32, stride: u64, out_w: u32, out_h: u32) -> Plan
+    requires w > 0 && h > 0 && out_w > 0 && out_h > 0 && stride > 0
+{
+    Plan.new_with_stride(w, h, out_w, out_h, true, stride)
+}
+
+priv fn Plan.new_with_stride(w: u32, h: u32, out_w: u32, out_h: u32, opaque: bool, src_rgb_stride: u64) -> Plan
     requires w > 0 && h > 0 && out_w > 0 && out_h > 0
 {
     let iw = w.to_u64()
@@ -728,7 +779,16 @@ pub fn Plan.new(w: u32, h: u32, out_w: u32, out_h: u32, opaque: bool) -> Plan
     let need_v = ih != oh
     let htaps = lanczos3_taps(iw, ow)
     let vtaps = if need_v { lanczos3_taps(ih, oh) } else { Taps { first: [], count: [], weights: [], pair_weights: [], pair_off: [], stride: 1 } }
-    Plan { iw, ih, ow, oh, need_h, need_v, opaque, htaps, vtaps }
+    Plan { iw, ih, ow, oh, need_h, need_v, opaque, src_rgb_stride, htaps, vtaps }
+}
+
+@inline(always)
+priv fn stage_src_row(plan: Plan, src: [u8], sy: u64, mut dst: [f32], dst_at: u64) {
+    if plan.src_rgb_stride > 0 {
+        widen_rgb_row_simd(src, sy * plan.src_rgb_stride + 1, plan.iw, mut dst, dst_at)
+    } else {
+        premultiply_row_simd(src, sy * plan.iw * 4, plan.iw, plan.opaque, mut dst, dst_at)
+    }
 }
 
 /// Renders output rows `y0 .. y1` one row at a time into two L1-resident `ow * 4`-byte rolling
@@ -751,9 +811,17 @@ pub fn Plan.render_rows_pairs(
         let line = Vec.filled(rstride, 0.0f32)
         for oy in r_start..y1 {
             if plan.need_h {
-                premultiply_row_simd(src, oy * iw * 4, iw, plan.opaque, mut row, 0)
+                stage_src_row(plan, src, oy, mut row, 0)
                 filter_1row_f32x8(row, plan.htaps, mut line, 0)
                 unpremultiply_row_mode(line, ow, plan.opaque, mut cur, 0)
+            } else if plan.src_rgb_stride > 0 {
+                let s_at = oy * plan.src_rgb_stride + 1
+                for x in 0..ow {
+                    cur[x * 4] = src[s_at + x * 3]
+                    cur[x * 4 + 1] = src[s_at + x * 3 + 1]
+                    cur[x * 4 + 2] = src[s_at + x * 3 + 2]
+                    cur[x * 4 + 3] = 255u8
+                }
             } else {
                 let s_at = oy * rstride
                 let _ = std.slice.copy_bytes(mut cur.view_of_mut(), src[s_at..s_at + rstride])
@@ -783,10 +851,10 @@ pub fn Plan.render_rows_pairs(
         }
         while next < first + n {
             if plan.need_h && next + 4 <= ih && (next + 3) - first < cap {
-                premultiply_row_simd(src, next * iw * 4, iw, plan.opaque, mut pm4, 0)
-                premultiply_row_simd(src, (next + 1) * iw * 4, iw, plan.opaque, mut pm4, pm_stride)
-                premultiply_row_simd(src, (next + 2) * iw * 4, iw, plan.opaque, mut pm4, pm_stride * 2)
-                premultiply_row_simd(src, (next + 3) * iw * 4, iw, plan.opaque, mut pm4, pm_stride * 3)
+                stage_src_row(plan, src, next, mut pm4, 0)
+                stage_src_row(plan, src, next + 1, mut pm4, pm_stride)
+                stage_src_row(plan, src, next + 2, mut pm4, pm_stride * 2)
+                stage_src_row(plan, src, next + 3, mut pm4, pm_stride * 3)
                 let pv = pm4.view_of()
                 let o0 = (next % cap) * rstride
                 let o1 = ((next + 1) % cap) * rstride
@@ -801,10 +869,10 @@ pub fn Plan.render_rows_pairs(
             } else {
                 let at = (next % cap) * rstride
                 if plan.need_h {
-                    premultiply_row_simd(src, next * iw * 4, iw, plan.opaque, mut pm4, 0)
+                    stage_src_row(plan, src, next, mut pm4, 0)
                     filter_1row_f32x8(pm4.view_of()[0..pm_stride], plan.htaps, mut ring, at)
                 } else {
-                    premultiply_row_simd(src, next * iw * 4, iw, plan.opaque, mut ring, at)
+                    stage_src_row(plan, src, next, mut ring, at)
                 }
                 next += 1
             }
