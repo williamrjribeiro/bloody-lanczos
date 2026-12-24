@@ -8,9 +8,9 @@ To ground our optimization work in real Blood code beyond the local compiler clo
 1. `gh search repos '"written in Blood"' --limit 30`
 2. GitHub REST API topic search: `GET /search/repositories?q=topic:blood-lang&per_page=30` (returned 222 total repositories tagged `blood-lang`)
 3. GitHub REST API description/README search: `GET /search/repositories?q=blood+language+in:description,readme&per_page=30`
-4. Direct inspection of curated Blood catalogs:
+4. Curated Blood catalogs (all four appeared in the search results above; the provider log shows licence lookups only for `neiii/awesome-blood` and `ExtraBinoss/awesome-blood`, and the thread read one saved `awesome-blood` README whose fetch is not recorded in the log):
    - [`AkashPriyadarshii/awesome-blood`](https://github.com/AkashPriyadarshii/awesome-blood) (CC0-1.0, 67 curated repositories)
-   - [`Ucok23/awesome-blood`](https://github.com/Ucok23/awesome-blood) (CC0-1.0)
+   - [`Ucok23/awesome-blood`](https://github.com/Ucok23/awesome-blood) (NOASSERTION)
    - [`neiii/awesome-blood`](https://github.com/neiii/awesome-blood) (CC0-1.0)
    - [`ExtraBinoss/awesome-blood`](https://github.com/ExtraBinoss/awesome-blood) (CC0-1.0)
 5. Direct web/API lookups of image, SIMD, compression, and benchmark Blood projects: `OneNoted/blood-optic`, `samueljcook/vorma`, `anomalyco/thorn`, `BenGFly/retina`, `anomalyco/blood-benchmarks`, and `zupat/related_post_gen` PR #609.
@@ -41,8 +41,8 @@ To ground our optimization work in real Blood code beyond the local compiler clo
 #### Other Public Blood Projects Checked (Irrelevant to Image Resampling / PNG Performance)
 - [`anomalyco/thorn`](https://github.com/anomalyco/thorn) (unspecified licence, 37 `.blood` files): package manager (`src/execute.blood`, `src/fetch.blood`) — I/O and subprocess orchestration only, no SIMD or image code.
 - [`samueljcook/vorma`](https://github.com/samueljcook/vorma) (unspecified licence): `main` branch currently contains 0 `.blood` files (Rust + TypeScript workspace).
-- [`wired-layer-co-labs/uv-blood`](https://github.com/wired-layer-co-labs/uv-blood) (MIT): Python package manager port — CLI/HTTP/packaging, no SIMD or image processing.
-- [`spinualexandru/libwayland-blood`](https://github.com/spinualexandru/libwayland-blood) (MIT): Wayland protocol client bindings — IPC/socket serialization only.
+- [`wired-layer-co-labs/uv-blood`](https://github.com/wired-layer-co-labs/uv-blood) (licence unspecified): Python package manager port — CLI/HTTP/packaging, no SIMD or image processing.
+- [`spinualexandru/libwayland-blood`](https://github.com/spinualexandru/libwayland-blood) (NOASSERTION): Wayland protocol client bindings — IPC/socket serialization only.
 - [`dprint/dprint-plugin-blood`](https://github.com/dprint/dprint-plugin-blood) (MIT): Blood code formatter plugin — AST/text formatting in Rust/WASM.
 - [`tryalan-ai/bpip`](https://github.com/tryalan-ai/bpip), [`kaumnen/uq`](https://github.com/kaumnen/uq), [`anomalyco/casket`](https://github.com/anomalyco/casket), [`MarrowMC/marrow`](https://github.com/MarrowMC/marrow), [`orhun/batatui`](https://github.com/orhun/batatui), [`devagrawal09/clots`](https://github.com/devagrawal09/clots), [`ryuzcorp/blade`](https://github.com/ryuzcorp/blade) (from `awesome-blood` lists): CLI tools, TUI frameworks, Minecraft server, KV/HTTP utilities — no image resampling, PNG codec, or high-throughput SIMD compression kernels.
 

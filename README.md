@@ -252,7 +252,11 @@ Two of these tests were deliberately broken to show they catch a kernel that is 
   decode the dominant stage on very large downscales.
 - Parallel sync-flushed DEFLATE (`Balanced` default) matches or beats `b581f39` on diagrams and downscales, with a
   modest `+4–7%` size increase on upscaled UI screenshots (`BLOOD_LANCZOS_COMPRESS=fast` trades `+4–17%` size for
-  extra speed on large upscales).
+  extra speed on large upscales). Outside the benchmark table the increase can be larger: upscaled icons and
+  alpha logos are `+12–17%` (`icon_pwa512 x3` 1.171×, `logo_eof_softalpha x2` 1.119×, `logo_eof_softalpha /2` 1.070×),
+  and some synthetic patterns are much larger (`syn_checker_255 x3` 2.99×, `syn_gradient_256 x5` 1.81×,
+  `syn_photo_640x480 x5` 1.20×). Over all 457 outputs, Balanced is larger than `b581f39` in 147 cases and smaller
+  in 51 (total bytes +2.0%); Fast is larger again than Balanced on most outputs.
 - File names that are not valid UTF-8 are refused as "no such file", because `std.os.args()` replaces bad bytes.
 - A symlink input gets its output next to the link, named after the link. If the output name is already a symlink, the
   link is replaced, never its target.
