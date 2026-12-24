@@ -1449,8 +1449,8 @@ pub fn encode_rgba_par(
     }
     // Fixed deterministic stripe count (~256 KiB target, clamped to [1, 16] and h64 / 4),
     // independent of thread scheduling so repeated runs produce byte-identical PNGs.
-    let want = std.num.max<u64>(1, (raw_size + 262_143) / 262_144)
-    let n_stripes = std.num.min<u64>(std.num.min<u64>(want, 16u64), std.num.max<u64>(1u64, h64 / 4))
+    let want = std.num.max<u64>(1, (raw_size + 131_071) / 131_072)
+    let n_stripes = std.num.min<u64>(std.num.min<u64>(want, 32u64), std.num.max<u64>(1u64, h64 / 4))
     let threads = std.tasks.Tasks.width()
     if threads <= 1 || n_stripes <= 1 {
         let stripes = Vec.with_capacity<StripeOut>(n_stripes)
@@ -1513,8 +1513,8 @@ priv fn run_fused_plan(
     let ow = out_w.to_u64()
     let oh = out_h.to_u64()
     let t_all0 = std.perf.now_ns()
-    let want = std.num.max<u64>(1, (raw_rgb + 262_143) / 262_144)
-    let n_stripes = std.num.min<u64>(std.num.min<u64>(want, 16u64), std.num.max<u64>(1u64, oh / 4))
+    let want = std.num.max<u64>(1, (raw_rgb + 131_071) / 131_072)
+    let n_stripes = std.num.min<u64>(std.num.min<u64>(want, 32u64), std.num.max<u64>(1u64, oh / 4))
     let threads = std.tasks.Tasks.width()
     let stripes = if threads <= 1 || n_stripes <= 1 {
         let out_s = Vec.with_capacity<StripeOut>(n_stripes)
