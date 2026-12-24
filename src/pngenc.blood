@@ -534,20 +534,31 @@ priv fn emit_dynamic_block(
         }
     }
 
-    // Fast slice-backed 64-bit token spelling loop (zero per-byte Vec.push overhead).
-    let max_body_bytes = (dyn_bits + 7) / 8 + 16
-    let base_len = out.len()
-    let written = out.write_zeroed_u8(max_body_bytes, { mut dst =>
+    // Fast slice-backed 64-bit token spelling loop (batches pairs of consecutive literals into one store).
+    let max_body_bytes = (dyn_bits + 7) / 8 + 24
+    let _ = out.write_zeroed_u8(max_body_bytes, { mut dst =>
         let acc = bw.acc
         let nb = bw.nb
         let pos: u64 = 0
-        let dlim = if dst.len() >= 8 { dst.len() - 8 } else { 0 }
+        let dlim = if dst.len() >= 16 { dst.len() - 16 } else { 0 }
         let ti: u64 = 0
         while ti < nt && pos <= dlim {
             let tok = toks[ti]
             if (tok & 0x8000_0000u32) == 0u32 {
-                let lc = lit_codes[(tok & 255u32).to_u64()]
-                fast_put_slice(mut acc, mut nb, mut pos, mut dst, (lc >> 5u32).to_u64(), (lc & 31u32).to_u64())
+                let lc0 = lit_codes[(tok & 255u32).to_u64()]
+                let w0 = (lc0 & 31u32).to_u64()
+                if ti + 1 < nt {
+                    let tok1 = toks[ti + 1]
+                    if (tok1 & 0x8000_0000u32) == 0u32 {
+                        let lc1 = lit_codes[(tok1 & 255u32).to_u64()]
+                        let w1 = (lc1 & 31u32).to_u64()
+                        let v01 = (lc0 >> 5u32).to_u64() | ((lc1 >> 5u32).to_u64() << (w0 & 63))
+                        fast_put_slice(mut acc, mut nb, mut pos, mut dst, v01, w0 + w1)
+                        ti += 2
+                        continue
+                    }
+                }
+                fast_put_slice(mut acc, mut nb, mut pos, mut dst, (lc0 >> 5u32).to_u64(), w0)
             } else {
                 let lm3 = ((tok >> 15u32) & 511u32).to_u64()
                 let len = lm3 + 3
@@ -578,37 +589,49 @@ priv fn emit_dynamic_block(
         bw.nb = nb
         pos
     })
-    let _ = written
-    let _ = base_len
 }
 
-/// Compresses `data` into raw RFC 1951 blocks inside `out`.
-/// When `is_last` is true, the final block has `BFINAL = 1` and trailing bits are flushed.
-/// When `is_last` is false, all blocks have `BFINAL = 0` and a sync-flush aligns `out` to a byte boundary.
+/// Reusable L2-resident scratch workspace for compressing multiple chunks within one stripe.
+priv struct DeflateScratch {
+    head: Vec<u32>
+    head3: Vec<u32>
+    toks: Vec<u32>
+}
+
+priv fn DeflateScratch.new() -> DeflateScratch {
+    DeflateScratch {
+        head: Vec.filled(HASH_SIZE * 2, 0u32),
+        head3: Vec.filled(HASH_SIZE, 0u32),
+        toks: Vec.filled(BLOCK_MAX_TOKENS + 8, 0u32),
+    }
+}
+
+/// Compresses one chunk `data` onto `out` carrying `bw` across chunks within a stripe.
+/// Uses `is_last_block` for the final block's `BFINAL` bit; caller aligns or sync-flushes after the stripe.
 @overflow(wrap)
-pub fn deflate_stripe(data: [u8], is_last: bool) -> Vec<u8> {
+priv fn deflate_chunk_into(
+    data: [u8], is_last_block: bool, mut sc: DeflateScratch, mut bw: BitsOut, mut out: Vec<u8>,
+) {
     let n = data.len()
-    let out = Vec.with_capacity_u8(n / 2 + 64)
-    let bw = BitsOut { acc: 0, nb: 0 }
     if n == 0 {
-        emit_stored_span(mut bw, mut out, data, 0, 0, is_last)
-        if !is_last { emit_sync_flush(mut bw, mut out) }
-        return out
+        if is_last_block { emit_stored_span(mut bw, mut out, data, 0, 0, true) }
+        return
     }
     if n < 16 {
-        emit_stored_span(mut bw, mut out, data, 0, n, is_last)
-        if !is_last { emit_sync_flush(mut bw, mut out) }
-        return out
+        emit_stored_span(mut bw, mut out, data, 0, n, is_last_block)
+        return
     }
-
-    // 2-entry hash4 buckets (16,384 x 2 u32 = 128 KiB) + 1-entry hash3 table (64 KiB), both L2-resident.
-    // Positions are stored as `pos + 1` so `0` means empty.
-    let head = Vec.filled(HASH_SIZE * 2, 0u32)
-    let htbl = head.view_of_mut()
-    let head3 = Vec.filled(HASH_SIZE, 0u32)
-    let htbl3 = head3.view_of_mut()
-    let toks = Vec.filled(BLOCK_MAX_TOKENS + 8, 0u32)
-    let tbuf = toks.view_of_mut()
+    let htbl = sc.head.view_of_mut()
+    let htbl3 = sc.head3.view_of_mut()
+    let tbuf = sc.toks.view_of_mut()
+    if htbl.len() < 32_768 || htbl3.len() < 16_384 || tbuf.len() < BLOCK_MAX_TOKENS + 8 {
+        emit_stored_span(mut bw, mut out, data, 0, n, is_last_block)
+        return
+    }
+    // Zero hash tables in place via 32-byte SIMD stores (192 KiB, L2-resident).
+    let z8 = std.simd.u32x8.splat(0u32)
+    for g in 0..4_096u64 { std.simd.u32x8.store_slice(z8, mut htbl, g * 8) }
+    for g in 0..2_048u64 { std.simd.u32x8.store_slice(z8, mut htbl3, g * 8) }
     let lit_freq = [0u32; 286]
     let dist_freq = [0u32; 30]
 
@@ -646,29 +669,28 @@ pub fn deflate_stripe(data: [u8], is_last: bool) -> Vec<u8> {
                 lit_freq[257 + lc] += 1u32
                 dist_freq[0] += 1u32
                 nt += 1
-                // Update hash at start and end of run so transitions match later.
-                let slot0 = hash4(data, at) * 2
+                let slot0 = (hash4(data, at) * 2) & 32_766
                 htbl[slot0 + 1] = htbl[slot0]
                 htbl[slot0] = (at + 1).to_u32()
                 at += rlen
                 if at < safe_end {
                     let w_end = std.bytes.load_u32_le(data, at - 1)
-                    let slot1 = (((w_end * HASH_MUL) >> (32 - HASH_BITS).to_u32()).to_u64() & HASH_MASK) * 2
+                    let slot1 = ((((w_end * HASH_MUL) >> 18u32).to_u64() & 16_383) * 2) & 32_766
                     htbl[slot1 + 1] = htbl[slot1]
                     htbl[slot1] = at.to_u32()
-                    htbl3[hash3(w_end)] = at.to_u32()
+                    htbl3[hash3(w_end) & 16_383] = at.to_u32()
                 }
                 continue
             }
         }
 
         let w4 = std.bytes.load_u32_le(data, at)
-        let slot = (((w4 * HASH_MUL) >> (32 - HASH_BITS).to_u32()).to_u64() & HASH_MASK) * 2
+        let slot = ((((w4 * HASH_MUL) >> 18u32).to_u64() & 16_383) * 2) & 32_766
         let p0 = htbl[slot].to_u64()
         let p1 = htbl[slot + 1].to_u64()
         htbl[slot + 1] = p0.to_u32()
         htbl[slot] = (at + 1).to_u32()
-        let s3 = hash3(w4)
+        let s3 = hash3(w4) & 16_383
         let q3 = htbl3[s3].to_u64()
         htbl3[s3] = (at + 1).to_u32()
 
@@ -695,7 +717,6 @@ pub fn deflate_stripe(data: [u8], is_last: bool) -> Vec<u8> {
                 }
             }
         }
-        // Fallback 3-byte hash probe for RGB8 3-byte repeats when 4-byte hash missed.
         if best_len < 4 && q3 > 0 {
             let cand = q3 - 1
             let dist = at - cand
@@ -713,7 +734,7 @@ pub fn deflate_stripe(data: [u8], is_last: bool) -> Vec<u8> {
             if best_len < 24 && at + 1 < safe_end {
                 let at1 = at + 1
                 let wn = std.bytes.load_u32_le(data, at1)
-                let sn = (((wn * HASH_MUL) >> (32 - HASH_BITS).to_u32()).to_u64() & HASH_MASK) * 2
+                let sn = ((((wn * HASH_MUL) >> 18u32).to_u64() & 16_383) * 2) & 32_766
                 let q0 = htbl[sn].to_u64()
                 if q0 > 0 {
                     let cnd = q0 - 1
@@ -741,19 +762,18 @@ pub fn deflate_stripe(data: [u8], is_last: bool) -> Vec<u8> {
             lit_freq[257 + lc] += 1u32
             dist_freq[dc] += 1u32
             nt += 1
-            // Insert intermediate positions for short matches so we don't miss nearby repeats.
             let next_at = at + best_len
             let ins_lim = std.num.min<u64>(next_at, safe_end)
-            if best_len <= 16 {
+            if best_len <= 12 {
                 let k = at + 1
                 while k < ins_lim {
-                    let sk = hash4(data, k) * 2
+                    let sk = (hash4(data, k) * 2) & 32_766
                     htbl[sk + 1] = htbl[sk]
                     htbl[sk] = (k + 1).to_u32()
                     k += 1
                 }
             } else if ins_lim > at + 2 {
-                let sk = hash4(data, ins_lim - 1) * 2
+                let sk = (hash4(data, ins_lim - 1) * 2) & 32_766
                 htbl[sk + 1] = htbl[sk]
                 htbl[sk] = ins_lim.to_u32()
             }
@@ -767,7 +787,17 @@ pub fn deflate_stripe(data: [u8], is_last: bool) -> Vec<u8> {
         }
     }
 
-    emit_dynamic_block(mut bw, mut out, data, block_start, n, tbuf, nt, mut lit_freq, dist_freq, is_last)
+    emit_dynamic_block(mut bw, mut out, data, block_start, n, tbuf, nt, mut lit_freq, dist_freq, is_last_block)
+}
+
+/// Compresses `data` into raw RFC 1951 blocks inside `out`.
+/// When `is_last` is true, the final block has `BFINAL = 1` and trailing bits are flushed.
+/// When `is_last` is false, all blocks have `BFINAL = 0` and a sync-flush aligns `out` to a byte boundary.
+pub fn deflate_stripe(data: [u8], is_last: bool) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(data.len() / 2 + 64)
+    let bw = BitsOut { acc: 0, nb: 0 }
+    let sc = DeflateScratch.new()
+    deflate_chunk_into(data, is_last, mut sc, mut bw, mut out)
     if is_last {
         align_bits(mut bw, mut out)
     } else {
@@ -897,9 +927,9 @@ priv fn filter_rgb_direct(cur: [u8], up: [u8], filter: u8, mut out: [u8]) {
 }
 
 /// Fused resample + filter + DEFLATE for one stripe `y0..y1` of an opaque image,
-/// keeping only two `ow * 4`-byte rolling pixel rows in L1 cache (no full-frame RGBA allocation).
-/// Samples full 5-filter selection every 8 rows (and after any identical-row run), emitting
-/// the winning filter directly on intermediate rows via `filter_rgb_direct`.
+/// keeping only two `ow * 4`-byte rolling pixel rows in L1 cache and streaming filtered
+/// rows through a reusable <= 512 KiB L2-resident chunk buffer (eliminating multi-MB
+/// per-stripe raw allocations and keeping hash tables + filtered data in L2 cache).
 priv fn fused_opaque_stripe(
     plan: blood_lanczos.resample.Plan, src: [u8], ow: u64,
     y0: u64, y1: u64, is_last: bool,
@@ -907,21 +937,29 @@ priv fn fused_opaque_stripe(
     let stride = 1 + ow * 3
     let rows = y1 - y0
     let raw_len = rows * stride
-    let raw = Vec.zeroed_u8(raw_len)
+    let chunk_rows = std.num.min<u64>(rows, std.num.max<u64>(1u64, 524_288u64 / stride))
+    let chunk_buf = Vec.zeroed_u8(chunk_rows * stride)
+    let sc = DeflateScratch.new()
+    let zbytes = Vec.with_capacity_u8(raw_len / 16 + 1024)
+    let bw = BitsOut { acc: 0, nb: 0 }
+    let adler: u32 = 1u32
+    let fill_rows: u64 = 0
     let hint: u8 = 4u8
     let need_score = true
-    let flt_ns: u64 = 0
+    let enc_ns: u64 = 0
     let t0 = std.perf.now_ns()
     plan.render_rows_pairs(src, y0, y1, { oy, cur, up =>
-        let tf0 = std.perf.now_ns()
+        let te0 = std.perf.now_ns()
         let dy = oy - y0
+        let off = fill_rows * stride
         if oy > 0u64 {
             let tag = image.png.try_same_row_tag(cur, up, true)
             if tag != 255u8 {
-                raw[dy * stride] = tag
+                chunk_buf[off] = tag
+                image.png.zero_bytes(mut chunk_buf, off + 1, stride - 1)
                 need_score = true
             } else {
-                let dst = raw.slice_mut(dy * stride, (dy + 1) * stride)
+                let dst = chunk_buf.slice_mut(off, off + stride)
                 if need_score || (dy & 7u64) == 0u64 {
                     hint = image.png.filter_row_hint(cur, up, true, hint, mut dst)
                     need_score = false
@@ -930,18 +968,30 @@ priv fn fused_opaque_stripe(
                 }
             }
         } else {
-            let dst = raw.slice_mut(0u64, stride)
+            let dst = chunk_buf.slice_mut(off, off + stride)
             hint = image.png.filter_row_hint(cur, up, true, hint, mut dst)
             need_score = true
         }
-        flt_ns += std.perf.now_ns() - tf0
+        fill_rows += 1
+        let is_final_row = oy + 1 == y1
+        if fill_rows == chunk_rows || is_final_row {
+            let used = fill_rows * stride
+            let slice = chunk_buf.view_of()[0..used]
+            adler = std.compress.deflate.adler32_from(adler, slice)
+            deflate_chunk_into(slice, is_last && is_final_row, mut sc, mut bw, mut zbytes)
+            fill_rows = 0
+        }
+        enc_ns += std.perf.now_ns() - te0
     })
+    let tf0 = std.perf.now_ns()
+    if is_last {
+        align_bits(mut bw, mut zbytes)
+    } else {
+        emit_sync_flush(mut bw, mut zbytes)
+    }
     let t1 = std.perf.now_ns()
-    let adler = std.compress.deflate.adler32(raw)
-    let zbytes = deflate_stripe(raw, is_last)
-    let t2 = std.perf.now_ns()
-    let rs_ns = if t1 - t0 > flt_ns { (t1 - t0) - flt_ns } else { 0 }
-    let enc_ns = flt_ns + (t2 - t1)
+    enc_ns += t1 - tf0
+    let rs_ns = if t1 - t0 > enc_ns { (t1 - t0) - enc_ns } else { 0 }
     StripeOut { zbytes, adler, raw_len, rs_ns, enc_ns }
 }
 
