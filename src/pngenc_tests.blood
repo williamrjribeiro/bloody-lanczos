@@ -92,3 +92,29 @@ test "fused resize_and_encode_par is byte-identical to 2-step resize + encode" {
     assert fused_mt == two_step
     assert f1 == fused_1t
 }
+
+test "filter_rgb_direct matches scalar PNG filters 0..4 on odd width" {
+    let w: u64 = 73
+    let up = make_test_image(w.to_u32(), 1, 255)
+    let cur = make_test_image(w.to_u32(), 2, 255).slice(w * 4, w * 8)
+    let stride = 1 + w * 3
+    for f in 0..5u8 {
+        let got = Vec.zeroed_u8(stride)
+        filter_rgb_direct(cur, up, f, mut got)
+        assert got[0] == f
+        for x in 0..w {
+            for c in 0..3u64 {
+                let v = cur[x * 4 + c]
+                let a: u8 = if x > 0 { cur[(x - 1) * 4 + c] } else { 0u8 }
+                let b = up[x * 4 + c]
+                let d: u8 = if x > 0 { up[(x - 1) * 4 + c] } else { 0u8 }
+                let pred: u8 = if f == 0u8 { 0u8 }
+                    else if f == 1u8 { a }
+                    else if f == 2u8 { b }
+                    else if f == 3u8 { ((a.to_u32() + b.to_u32()) >> 1).to_u8() }
+                    else { paeth_scalar(a.to_i32(), b.to_i32(), d.to_i32()) }
+                assert got[1 + x * 3 + c] == v.wrapping_sub(pred)
+            }
+        }
+    }
+}

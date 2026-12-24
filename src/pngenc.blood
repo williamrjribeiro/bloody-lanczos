@@ -793,8 +793,113 @@ priv struct StripeOut {
     enc_ns: u64 = 0
 }
 
+@inline
+@overflow(wrap)
+priv fn paeth_scalar(a: i32, b: i32, c: i32) -> u8 {
+    let pa = b - c
+    let pb = a - c
+    let pc = pa + pb
+    let da = if pa < 0 { 0 - pa } else { pa }
+    let db = if pb < 0 { 0 - pb } else { pb }
+    let dc = if pc < 0 { 0 - pc } else { pc }
+    if da <= db && da <= dc { a.to_u8() } else if db <= dc { b.to_u8() } else { c.to_u8() }
+}
+
+/// Emits one RGB8 PNG filtered row straight from RGBA8 `cur` and `up` using a single known
+/// `filter` (`0..=4`), avoiding 5-filter scoring on rows between sampled rows.
+/// Reuses `image.png.filter_rgb_bulk_*` for the SIMD interior.
+@overflow(wrap)
+priv fn filter_rgb_direct(cur: [u8], up: [u8], filter: u8, mut out: [u8]) {
+    let n = cur.len()
+    let need = (n >> 2) * 3 + 1
+    if up.len() < n || out.len() < need || n < 48 || (n & 3) != 0 {
+        let _ = image.png.filter_row_hint(cur, up, true, filter, mut out)
+        return
+    }
+    out[0] = filter
+    let out_len = out.len()
+    let i: u64 = 0
+    let at: u64 = 1
+    if filter == 0u8 || filter == 2u8 {
+        let blocks = std.num.min<u64>(n >> 5, (out_len - 5) / 24)
+        if blocks > 0 {
+            let sbulk = blocks * 32
+            let dbulk = blocks * 24 + 4
+            if filter == 0u8 {
+                image.png.filter_rgb_bulk0(cur[0..sbulk], mut out[1..1 + dbulk], blocks)
+            } else {
+                image.png.filter_rgb_bulk_sub(cur[0..sbulk], up[0..sbulk], mut out[1..1 + dbulk], blocks)
+            }
+            i = sbulk
+            at = 1 + blocks * 24
+        }
+    } else {
+        // First 4 pixels (16 RGBA bytes -> 12 RGB bytes).
+        for p in 0..4u64 {
+            let si = p * 4
+            let di = 1 + p * 3
+            for c in 0..3u64 {
+                let x = cur[si + c]
+                let a: u8 = if p > 0 { cur[si - 4 + c] } else { 0u8 }
+                let b = up[si + c]
+                let d: u8 = if p > 0 { up[si - 4 + c] } else { 0u8 }
+                let pred: u8 = if filter == 1u8 {
+                    a
+                } else if filter == 3u8 {
+                    ((a.to_u32() + b.to_u32()) >> 1).to_u8()
+                } else {
+                    paeth_scalar(a.to_i32(), b.to_i32(), d.to_i32())
+                }
+                out[di + c] = x - pred
+            }
+        }
+        i = 16
+        at = 13
+        if n >= 48 && out_len >= 41 {
+            let blocks = std.num.min<u64>((n - 16) >> 5, (out_len - 17) / 24)
+            if blocks > 0 {
+                let sbulk = blocks * 32
+                let dbulk = blocks * 24 + 4
+                if filter == 1u8 {
+                    image.png.filter_rgb_bulk_sub(cur[16..16 + sbulk], cur[12..12 + sbulk], mut out[13..13 + dbulk], blocks)
+                } else if filter == 3u8 {
+                    image.png.filter_rgb_bulk_avg(cur[16..16 + sbulk], cur[12..12 + sbulk], up[16..16 + sbulk], mut out[13..13 + dbulk], blocks)
+                } else {
+                    image.png.filter_rgb_bulk_paeth(cur[16..16 + sbulk], cur[12..12 + sbulk], up[16..16 + sbulk], up[12..12 + sbulk], mut out[13..13 + dbulk], blocks)
+                }
+                i = 16 + sbulk
+                at = 13 + blocks * 24
+            }
+        }
+    }
+    while i < n {
+        for c in 0..3u64 {
+            let x = cur[i + c]
+            let a: u8 = if i >= 4 { cur[i - 4 + c] } else { 0u8 }
+            let b = up[i + c]
+            let d: u8 = if i >= 4 { up[i - 4 + c] } else { 0u8 }
+            let pred: u8 = if filter == 0u8 {
+                0u8
+            } else if filter == 1u8 {
+                a
+            } else if filter == 2u8 {
+                b
+            } else if filter == 3u8 {
+                ((a.to_u32() + b.to_u32()) >> 1).to_u8()
+            } else {
+                paeth_scalar(a.to_i32(), b.to_i32(), d.to_i32())
+            }
+            out[at + c] = x - pred
+        }
+        i += 4
+        at += 3
+    }
+}
+
 /// Fused resample + filter + DEFLATE for one stripe `y0..y1` of an opaque image,
 /// keeping only two `ow * 4`-byte rolling pixel rows in L1 cache (no full-frame RGBA allocation).
+/// Samples full 5-filter selection every 8 rows (and after any identical-row run), emitting
+/// the winning filter directly on intermediate rows via `filter_rgb_direct`.
 priv fn fused_opaque_stripe(
     plan: blood_lanczos.resample.Plan, src: [u8], ow: u64,
     y0: u64, y1: u64, is_last: bool,
@@ -803,7 +908,8 @@ priv fn fused_opaque_stripe(
     let rows = y1 - y0
     let raw_len = rows * stride
     let raw = Vec.zeroed_u8(raw_len)
-    let hint: u8 = 2u8
+    let hint: u8 = 4u8
+    let need_score = true
     let flt_ns: u64 = 0
     let t0 = std.perf.now_ns()
     plan.render_rows_pairs(src, y0, y1, { oy, cur, up =>
@@ -813,14 +919,20 @@ priv fn fused_opaque_stripe(
             let tag = image.png.try_same_row_tag(cur, up, true)
             if tag != 255u8 {
                 raw[dy * stride] = tag
-                hint = tag
+                need_score = true
             } else {
                 let dst = raw.slice_mut(dy * stride, (dy + 1) * stride)
-                hint = image.png.filter_row_hint(cur, up, true, hint, mut dst)
+                if need_score || (dy & 7u64) == 0u64 {
+                    hint = image.png.filter_row_hint(cur, up, true, hint, mut dst)
+                    need_score = false
+                } else {
+                    filter_rgb_direct(cur, up, hint, mut dst)
+                }
             }
         } else {
             let dst = raw.slice_mut(0u64, stride)
             hint = image.png.filter_row_hint(cur, up, true, hint, mut dst)
+            need_score = true
         }
         flt_ns += std.perf.now_ns() - tf0
     })
@@ -843,7 +955,8 @@ priv fn filter_and_compress_stripe(
     let rows = y1 - y0
     let raw_len = rows * stride
     let raw = Vec.zeroed_u8(raw_len)
-    let hint: u8 = 2u8
+    let hint: u8 = 4u8
+    let need_score = true
     for dy in 0..rows {
         let y = y0 + dy
         let start = y * row
@@ -853,14 +966,20 @@ priv fn filter_and_compress_stripe(
             let tag = image.png.try_same_row_tag(cur, up, rgb)
             if tag != 255u8 {
                 raw[dy * stride] = tag
-                hint = tag
+                need_score = true
                 continue
             }
             let dst = raw.slice_mut(dy * stride, (dy + 1) * stride)
-            hint = image.png.filter_row_hint(cur, up, rgb, hint, mut dst)
+            if !rgb || need_score || (dy & 7u64) == 0u64 {
+                hint = image.png.filter_row_hint(cur, up, rgb, hint, mut dst)
+                need_score = false
+            } else {
+                filter_rgb_direct(cur, up, hint, mut dst)
+            }
         } else {
             let dst = raw.slice_mut(0u64, stride)
             hint = image.png.filter_row_hint(cur, pixels[0..0], rgb, hint, mut dst)
+            need_score = true
         }
     }
     let adler = std.compress.deflate.adler32(raw)
