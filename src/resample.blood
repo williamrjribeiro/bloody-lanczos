@@ -332,7 +332,7 @@ priv fn filter_4rows_f32x8(
     let n = first.len()
     let need = n * 4
     let dlen = dst.len()
-    if n == 0 || need > dlen { return }
+    if n == 0 || count.len() < n || po.len() < n || need > dlen { return }
     let dlim = dlen - need
     if o0 > dlim || o1 > dlim || o2 > dlim || o3 > dlim { return }
     let rlen = std.num.min<u64>(std.num.min<u64>(r0.len(), r1.len()), std.num.min<u64>(r2.len(), r3.len()))
@@ -345,7 +345,72 @@ priv fn filter_4rows_f32x8(
         let flen = np * 8
         let p_off = po[x]
         let ox = x * 4
-        if np == 4 && b <= rlen && 32 <= rlen - b && p_off <= pwlen && 32 <= pwlen - p_off {
+        if np == 3 && b <= rlen && 24 <= rlen - b && p_off <= pwlen && 24 <= pwlen - p_off {
+            let sr0 = r0[b..b + 24]
+            let sr1 = r1[b..b + 24]
+            let sr2 = r2[b..b + 24]
+            let sr3 = r3[b..b + 24]
+            let sw = pw[p_off..p_off + 24]
+            let w0 = std.simd.f32x8.load_slice(sw, 0)
+            let s0 = w0 * std.simd.f32x8.load_slice(sr0, 0)
+            let s1 = w0 * std.simd.f32x8.load_slice(sr1, 0)
+            let s2 = w0 * std.simd.f32x8.load_slice(sr2, 0)
+            let s3 = w0 * std.simd.f32x8.load_slice(sr3, 0)
+            let w1 = std.simd.f32x8.load_slice(sw, 8)
+            s0 = std.simd.f32x8.fma(w1, std.simd.f32x8.load_slice(sr0, 8), s0)
+            s1 = std.simd.f32x8.fma(w1, std.simd.f32x8.load_slice(sr1, 8), s1)
+            s2 = std.simd.f32x8.fma(w1, std.simd.f32x8.load_slice(sr2, 8), s2)
+            s3 = std.simd.f32x8.fma(w1, std.simd.f32x8.load_slice(sr3, 8), s3)
+            let w2 = std.simd.f32x8.load_slice(sw, 16)
+            s0 = std.simd.f32x8.fma(w2, std.simd.f32x8.load_slice(sr0, 16), s0)
+            s1 = std.simd.f32x8.fma(w2, std.simd.f32x8.load_slice(sr1, 16), s1)
+            s2 = std.simd.f32x8.fma(w2, std.simd.f32x8.load_slice(sr2, 16), s2)
+            s3 = std.simd.f32x8.fma(w2, std.simd.f32x8.load_slice(sr3, 16), s3)
+            std.simd.f32x4.store_slice(fold_clamp_f32x8(s0), mut dst, o0 + ox)
+            std.simd.f32x4.store_slice(fold_clamp_f32x8(s1), mut dst, o1 + ox)
+            std.simd.f32x4.store_slice(fold_clamp_f32x8(s2), mut dst, o2 + ox)
+            std.simd.f32x4.store_slice(fold_clamp_f32x8(s3), mut dst, o3 + ox)
+        } else if np == 6 && b <= rlen && 48 <= rlen - b && p_off <= pwlen && 48 <= pwlen - p_off {
+            let sr0 = r0[b..b + 48]
+            let sr1 = r1[b..b + 48]
+            let sr2 = r2[b..b + 48]
+            let sr3 = r3[b..b + 48]
+            let sw = pw[p_off..p_off + 48]
+            let w0 = std.simd.f32x8.load_slice(sw, 0)
+            let s0 = w0 * std.simd.f32x8.load_slice(sr0, 0)
+            let s1 = w0 * std.simd.f32x8.load_slice(sr1, 0)
+            let s2 = w0 * std.simd.f32x8.load_slice(sr2, 0)
+            let s3 = w0 * std.simd.f32x8.load_slice(sr3, 0)
+            let w1 = std.simd.f32x8.load_slice(sw, 8)
+            s0 = std.simd.f32x8.fma(w1, std.simd.f32x8.load_slice(sr0, 8), s0)
+            s1 = std.simd.f32x8.fma(w1, std.simd.f32x8.load_slice(sr1, 8), s1)
+            s2 = std.simd.f32x8.fma(w1, std.simd.f32x8.load_slice(sr2, 8), s2)
+            s3 = std.simd.f32x8.fma(w1, std.simd.f32x8.load_slice(sr3, 8), s3)
+            let w2 = std.simd.f32x8.load_slice(sw, 16)
+            s0 = std.simd.f32x8.fma(w2, std.simd.f32x8.load_slice(sr0, 16), s0)
+            s1 = std.simd.f32x8.fma(w2, std.simd.f32x8.load_slice(sr1, 16), s1)
+            s2 = std.simd.f32x8.fma(w2, std.simd.f32x8.load_slice(sr2, 16), s2)
+            s3 = std.simd.f32x8.fma(w2, std.simd.f32x8.load_slice(sr3, 16), s3)
+            let w3 = std.simd.f32x8.load_slice(sw, 24)
+            s0 = std.simd.f32x8.fma(w3, std.simd.f32x8.load_slice(sr0, 24), s0)
+            s1 = std.simd.f32x8.fma(w3, std.simd.f32x8.load_slice(sr1, 24), s1)
+            s2 = std.simd.f32x8.fma(w3, std.simd.f32x8.load_slice(sr2, 24), s2)
+            s3 = std.simd.f32x8.fma(w3, std.simd.f32x8.load_slice(sr3, 24), s3)
+            let w4 = std.simd.f32x8.load_slice(sw, 32)
+            s0 = std.simd.f32x8.fma(w4, std.simd.f32x8.load_slice(sr0, 32), s0)
+            s1 = std.simd.f32x8.fma(w4, std.simd.f32x8.load_slice(sr1, 32), s1)
+            s2 = std.simd.f32x8.fma(w4, std.simd.f32x8.load_slice(sr2, 32), s2)
+            s3 = std.simd.f32x8.fma(w4, std.simd.f32x8.load_slice(sr3, 32), s3)
+            let w5 = std.simd.f32x8.load_slice(sw, 40)
+            s0 = std.simd.f32x8.fma(w5, std.simd.f32x8.load_slice(sr0, 40), s0)
+            s1 = std.simd.f32x8.fma(w5, std.simd.f32x8.load_slice(sr1, 40), s1)
+            s2 = std.simd.f32x8.fma(w5, std.simd.f32x8.load_slice(sr2, 40), s2)
+            s3 = std.simd.f32x8.fma(w5, std.simd.f32x8.load_slice(sr3, 40), s3)
+            std.simd.f32x4.store_slice(fold_clamp_f32x8(s0), mut dst, o0 + ox)
+            std.simd.f32x4.store_slice(fold_clamp_f32x8(s1), mut dst, o1 + ox)
+            std.simd.f32x4.store_slice(fold_clamp_f32x8(s2), mut dst, o2 + ox)
+            std.simd.f32x4.store_slice(fold_clamp_f32x8(s3), mut dst, o3 + ox)
+        } else if np == 4 && b <= rlen && 32 <= rlen - b && p_off <= pwlen && 32 <= pwlen - p_off {
             let sr0 = r0[b..b + 32]
             let sr1 = r1[b..b + 32]
             let sr2 = r2[b..b + 32]
@@ -371,31 +436,6 @@ priv fn filter_4rows_f32x8(
             s1 = std.simd.f32x8.fma(w3, std.simd.f32x8.load_slice(sr1, 24), s1)
             s2 = std.simd.f32x8.fma(w3, std.simd.f32x8.load_slice(sr2, 24), s2)
             s3 = std.simd.f32x8.fma(w3, std.simd.f32x8.load_slice(sr3, 24), s3)
-            std.simd.f32x4.store_slice(fold_clamp_f32x8(s0), mut dst, o0 + ox)
-            std.simd.f32x4.store_slice(fold_clamp_f32x8(s1), mut dst, o1 + ox)
-            std.simd.f32x4.store_slice(fold_clamp_f32x8(s2), mut dst, o2 + ox)
-            std.simd.f32x4.store_slice(fold_clamp_f32x8(s3), mut dst, o3 + ox)
-        } else if np == 3 && b <= rlen && 24 <= rlen - b && p_off <= pwlen && 24 <= pwlen - p_off {
-            let sr0 = r0[b..b + 24]
-            let sr1 = r1[b..b + 24]
-            let sr2 = r2[b..b + 24]
-            let sr3 = r3[b..b + 24]
-            let sw = pw[p_off..p_off + 24]
-            let w0 = std.simd.f32x8.load_slice(sw, 0)
-            let s0 = w0 * std.simd.f32x8.load_slice(sr0, 0)
-            let s1 = w0 * std.simd.f32x8.load_slice(sr1, 0)
-            let s2 = w0 * std.simd.f32x8.load_slice(sr2, 0)
-            let s3 = w0 * std.simd.f32x8.load_slice(sr3, 0)
-            let w1 = std.simd.f32x8.load_slice(sw, 8)
-            s0 = std.simd.f32x8.fma(w1, std.simd.f32x8.load_slice(sr0, 8), s0)
-            s1 = std.simd.f32x8.fma(w1, std.simd.f32x8.load_slice(sr1, 8), s1)
-            s2 = std.simd.f32x8.fma(w1, std.simd.f32x8.load_slice(sr2, 8), s2)
-            s3 = std.simd.f32x8.fma(w1, std.simd.f32x8.load_slice(sr3, 8), s3)
-            let w2 = std.simd.f32x8.load_slice(sw, 16)
-            s0 = std.simd.f32x8.fma(w2, std.simd.f32x8.load_slice(sr0, 16), s0)
-            s1 = std.simd.f32x8.fma(w2, std.simd.f32x8.load_slice(sr1, 16), s1)
-            s2 = std.simd.f32x8.fma(w2, std.simd.f32x8.load_slice(sr2, 16), s2)
-            s3 = std.simd.f32x8.fma(w2, std.simd.f32x8.load_slice(sr3, 16), s3)
             std.simd.f32x4.store_slice(fold_clamp_f32x8(s0), mut dst, o0 + ox)
             std.simd.f32x4.store_slice(fold_clamp_f32x8(s1), mut dst, o1 + ox)
             std.simd.f32x4.store_slice(fold_clamp_f32x8(s2), mut dst, o2 + ox)
