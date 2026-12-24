@@ -592,11 +592,11 @@ priv fn emit_dynamic_block(
 }
 
 /// Compression preset for the parallel DEFLATE encoder.
-/// - `Balanced` (default): 4-byte hash-chain LZ77 (depth 24, `max_lazy = 16`, 2-byte end-of-match
-///   reject) + O(1) 3-byte hash table (`d <= 32 KiB`) + 12,288-token Dynamic Huffman blocks;
-///   matches or beats `b581f39` on diagrams/downscales and stays within 4–7% on upscaled screenshots.
-/// - `Fast`: 2-way `hash4` + 1-way `hash3` + 1-step lazy matching (`BLOOD_LANCZOS_COMPRESS=fast`);
-///   ~10–30% faster wall time on upscales at +4–17% larger files.
+/// - `Fast` (default): 2-way `hash4` + 1-way `hash3` + 1-step lazy matching (32,768-token Dynamic
+///   Huffman blocks); fastest save time on both 1 and 8 cores.
+/// - `Balanced` (optional, set `BLOOD_LANCZOS_COMPRESS=balanced` for smaller files): 4-byte
+///   hash-chain LZ77 (depth 6, `max_lazy = 8`, `nice_len = 64`, `max_insert = 16`, 2-byte
+///   end-of-match reject) + O(1) 3-byte hash table (`d <= 32 KiB`) + 12,288-token Dynamic Huffman.
 @derive(Copy, Eq)
 pub enum CompressMode {
     Balanced
@@ -734,10 +734,10 @@ priv fn deflate_chunk_chain_into(
     let lit_freq = [0u32; 286]
     let dist_freq = [0u32; 30]
 
-    let max_depth: u64 = 24
-    let max_lazy: u64 = 16
-    let nice_len: u64 = 96
-    let max_insert: u64 = 32
+    let max_depth: u64 = 6
+    let max_lazy: u64 = 8
+    let nice_len: u64 = 64
+    let max_insert: u64 = 16
 
     let at: u64 = 0
     let block_start: u64 = 0
@@ -1278,32 +1278,23 @@ priv fn fused_opaque_stripe(
     let fill_rows: u64 = 0
     let first_chunk = true
     let hint: u8 = 4u8
-    let need_score = true
     let enc_ns: u64 = 0
     let t0 = std.perf.now_ns()
     plan.render_rows_pairs(src, y0, y1, { oy, cur, up =>
         let te0 = std.perf.now_ns()
-        let dy = oy - y0
         let off = fill_rows * stride
         if oy > 0u64 {
             let tag = image.png.try_same_row_tag(cur, up, true)
             if tag != 255u8 {
                 chunk_buf[off] = tag
                 image.png.zero_bytes(mut chunk_buf, off + 1, stride - 1)
-                need_score = true
             } else {
                 let dst = chunk_buf.slice_mut(off, off + stride)
-                if need_score || (dy & 7u64) == 0u64 {
-                    hint = image.png.filter_row_hint(cur, up, true, hint, mut dst)
-                    need_score = false
-                } else {
-                    filter_rgb_direct(cur, up, hint, mut dst)
-                }
+                filter_rgb_direct(cur, up, 2u8, mut dst)
             }
         } else {
             let dst = chunk_buf.slice_mut(off, off + stride)
             hint = image.png.filter_row_hint(cur, up, true, hint, mut dst)
-            need_score = true
         }
         fill_rows += 1
         let is_final_row = oy + 1 == y1
@@ -1340,7 +1331,6 @@ priv fn filter_and_compress_stripe(
     let raw_len = rows * stride
     let raw = Vec.zeroed_u8(raw_len)
     let hint: u8 = 4u8
-    let need_score = true
     for dy in 0..rows {
         let y = y0 + dy
         let start = y * row
@@ -1350,20 +1340,17 @@ priv fn filter_and_compress_stripe(
             let tag = image.png.try_same_row_tag(cur, up, rgb)
             if tag != 255u8 {
                 raw[dy * stride] = tag
-                need_score = true
                 continue
             }
             let dst = raw.slice_mut(dy * stride, (dy + 1) * stride)
-            if !rgb || need_score || (dy & 7u64) == 0u64 {
+            if !rgb {
                 hint = image.png.filter_row_hint(cur, up, rgb, hint, mut dst)
-                need_score = false
             } else {
-                filter_rgb_direct(cur, up, hint, mut dst)
+                filter_rgb_direct(cur, up, 2u8, mut dst)
             }
         } else {
             let dst = raw.slice_mut(0u64, stride)
             hint = image.png.filter_row_hint(cur, pixels[0..0], rgb, hint, mut dst)
-            need_score = true
         }
     }
     let adler = std.compress.deflate.adler32(raw)

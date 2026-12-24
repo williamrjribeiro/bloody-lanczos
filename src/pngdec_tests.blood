@@ -69,7 +69,7 @@ test "wave8_rgb_up_paeth and decode_fast match image.png_decode on alternating U
     for pat in patterns {
         let (png, want_rgba) = build_mixed_rgb_png(73, 25, pat)
         let s = blood_lanczos.pngio.scan(png)?
-        let dec = decode_fast(png, s)?
+        let dec = provide { std.tasks.Tasks.Deterministic } { decode_fast(png, s)? }
         let .RgbStrided { w, h, stride, raw } = dec else { assert false; return }
         assert w == 73 && h == 25 && stride == 1 + 73 * 3
         for y in 0..25u64 {
@@ -82,4 +82,247 @@ test "wave8_rgb_up_paeth and decode_fast match image.png_decode on alternating U
             }
         }
     }
+}
+
+test "unfilter_rgb_inplace_par matches sequential unfilter across Sub/None restart points and all-Paeth gaps" {
+    // 720 x 720 RGB8 (> 1.5 MiB) so the parallel path activates under PoolTasks.
+    let pat: Vec<u8> = [4, 2, 4, 4, 2, 3, 4, 2, 1, 4, 2, 0, 4, 2, 4, 4, 2]
+    let (png, want_rgba) = build_mixed_rgb_png(720, 720, pat)
+    let s = blood_lanczos.pngio.scan(png)?
+    let dec_mt = provide { std.tasks.PoolTasks } { decode_fast(png, s)? }
+    let dec_1t = provide { std.tasks.Tasks.Deterministic } { decode_fast(png, s)? }
+    let .RgbStrided { stride: st1, raw: r1, .. } = dec_1t else { assert false; return }
+    let .RgbStrided { stride: st8, raw: r8, .. } = dec_mt else { assert false; return }
+    assert st1 == st8 && r1 == r8
+    for y in 0..720u64 {
+        for x in 0..720u64 {
+            let ro = y * st8 + 1 + x * 3
+            let ao = (y * 720 + x) * 4
+            assert r8[ro] == want_rgba[ao]
+            assert r8[ro + 1] == want_rgba[ao + 1]
+            assert r8[ro + 2] == want_rgba[ao + 2]
+        }
+    }
+    // Verify invalid filter byte is rejected in parallel path.
+    let bad = Vec.zeroed_u8(720 * (1 + 720 * 3))
+    bad[400 * (1 + 720 * 3)] = 5u8
+    let bslice = bad.view_of_mut()
+    let ok = provide { std.tasks.PoolTasks } { unfilter_rgb_inplace_par(mut bslice, 720, 720) }
+    assert !ok
+}
+
+priv fn wrap_multi_idat_rgb_png(w: u32, h: u32, z: [u8], chunk_sizes: [u64]) -> Vec<u8> {
+    let png = Vec.with_capacity_u8(z.len() + 256)
+    png.push_bytes(b"\x89PNG\r\n\x1a\n")
+    let ihdr = Vec.new<u8>()
+    ihdr.push_u32_be(w); ihdr.push_u32_be(h)
+    ihdr.push(8u8); ihdr.push(2u8); ihdr.push(0u8); ihdr.push(0u8); ihdr.push(0u8)
+    png.push_u32_be(13u32)
+    let it = png.len()
+    png.push_bytes(b"IHDR"); png.push_bytes(ihdr)
+    png.push_u32_be(std.hash.crc32_from(0u32, png.view_of()[it..]))
+    let at: u64 = 0
+    let ci: u64 = 0
+    while at < z.len() || ci < chunk_sizes.len() {
+        let want = if ci < chunk_sizes.len() { chunk_sizes[ci] } else { z.len() - at }
+        ci += 1
+        let take = std.num.min<u64>(want, z.len() - at)
+        png.push_u32_be(take.to_u32())
+        let dt = png.len()
+        png.push_bytes(b"IDAT")
+        if take > 0 { png.push_bytes(z[at..at + take]) }
+        png.push_u32_be(std.hash.crc32_from(0u32, png.view_of()[dt..]))
+        at += take
+        if at >= z.len() && ci >= chunk_sizes.len() { break }
+    }
+    png.push_bytes(b"\x00\x00\x00\x00IEND\xae\x42\x60\x82")
+    png
+}
+
+test "multi-IDAT stored stream decodes without gather copy and rejects malformed/truncated streams" {
+    let w: u32 = 17
+    let h: u32 = 11
+    let stride: u64 = 1 + 17 * 3
+    let raw = Vec.zeroed_u8(h.to_u64() * stride)
+    for y in 0..h.to_u64() {
+        raw[y * stride] = if y == 0 { 0u8 } else { (y % 5).to_u8() }
+        for x in 1..stride { raw[y * stride + x] = ((x * 7 + y * 13) & 255).to_u8() }
+    }
+    let z = std.compress.deflate.deflate_zlib_level(raw, 0u8)
+    // Split across empty, 1-byte, and small IDAT chunks so headers and Adler-32 straddle boundaries.
+    let splits: [u64; 10] = [0, 1, 1, 1, 2, 0, 3, 19, 100, 9999]
+    let png = wrap_multi_idat_rgb_png(w, h, z, splits)
+    let s = blood_lanczos.pngio.scan(png)?
+    let dec = provide { std.tasks.Tasks.Deterministic } { decode_fast(png, s)? }
+    let ref_img = blood_lanczos.pngio.decode(png, s)?
+    let .RgbStrided { stride: got_st, raw: got_raw, .. } = dec else { assert false; return }
+    assert got_st == stride
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            let ro = y * got_st + 1 + x * 3
+            let ao = (y * w.to_u64() + x) * 4
+            assert got_raw[ro] == ref_img.pixels[ao]
+            assert got_raw[ro + 1] == ref_img.pixels[ao + 1]
+            assert got_raw[ro + 2] == ref_img.pixels[ao + 2]
+        }
+    }
+
+    // 1) Truncated multi-IDAT stored stream (missing final Adler-32 byte).
+    let trunc_png = wrap_multi_idat_rgb_png(w, h, z.view_of()[0..z.len() - 1], [1, 2, 10, 9999])
+    let ts = blood_lanczos.pngio.scan(trunc_png)?
+    let trunc_err = provide { std.tasks.Tasks.Deterministic } { (try decode_fast(trunc_png, ts)).is_err() }
+    assert trunc_err
+
+    // 2) Bad Adler-32 checksum across multi-IDAT stored stream.
+    let bad_adler = z.clone()
+    bad_adler[bad_adler.len() - 1] = bad_adler[bad_adler.len() - 1] ^ 1u8
+    let ba_png = wrap_multi_idat_rgb_png(w, h, bad_adler, [2, 5, 9999])
+    let bas = blood_lanczos.pngio.scan(ba_png)?
+    let ba_err = provide { std.tasks.Tasks.Deterministic } { (try decode_fast(ba_png, bas)).is_err() }
+    assert ba_err
+
+    // 3) Bad NLEN in stored block header.
+    let bad_nlen = z.clone()
+    bad_nlen[5] = bad_nlen[5] ^ 0xffu8
+    let bn_png = wrap_multi_idat_rgb_png(w, h, bad_nlen, [3, 3, 9999])
+    let bns = blood_lanczos.pngio.scan(bn_png)?
+    let bn_err = provide { std.tasks.Tasks.Deterministic } { (try decode_fast(bn_png, bns)).is_err() }
+    assert bn_err
+
+    // 4) Trailing garbage after Adler-32 trailer.
+    let extra = z.clone()
+    extra.push(0u8)
+    let ex_png = wrap_multi_idat_rgb_png(w, h, extra, [4, 20, 9999])
+    let exs = blood_lanczos.pngio.scan(ex_png)?
+    let ex_err = provide { std.tasks.Tasks.Deterministic } { (try decode_fast(ex_png, exs)).is_err() }
+    assert ex_err
+
+    // 5) Truncated mid-payload stored stream.
+    let mid_png = wrap_multi_idat_rgb_png(w, h, z.view_of()[0..20], [1, 3, 5, 11])
+    let ms = blood_lanczos.pngio.scan(mid_png)?
+    let mid_err = provide { std.tasks.Tasks.Deterministic } { (try decode_fast(mid_png, ms)).is_err() }
+    assert mid_err
+
+    // 6) Compressed multi-IDAT stream (falls back cleanly from stored path to inflate_into_exact).
+    let zc = std.compress.deflate.deflate_zlib_level(raw, 6u8)
+    let cmp_png = wrap_multi_idat_rgb_png(w, h, zc, [1, 2, 7, 13, 9999])
+    let cs = blood_lanczos.pngio.scan(cmp_png)?
+    let cmp_dec = provide { std.tasks.Tasks.Deterministic } { decode_fast(cmp_png, cs)? }
+    let .RgbStrided { stride: cst, raw: craw, .. } = cmp_dec else { assert false; return }
+    assert cst == stride && craw == got_raw
+
+    // 7) Mixed stored block 0 + compressed block 1 across multiple IDATs (must fall back cleanly).
+    let split_at = stride * 5
+    let zm = Vec.new<u8>()
+    zm.push(0x78u8); zm.push(0x01u8)
+    // Non-final stored block for first 5 rows
+    zm.push(0u8)
+    let l0 = split_at.to_u32()
+    let nl0 = (~l0) & 0xffffu32
+    zm.push((l0 & 255u32).to_u8()); zm.push(((l0 >> 8) & 255u32).to_u8())
+    zm.push((nl0 & 255u32).to_u8()); zm.push(((nl0 >> 8) & 255u32).to_u8())
+    zm.push_bytes(raw.view_of()[0..split_at])
+    // Final compressed block for remaining rows
+    zm.push_bytes(std.compress.deflate.deflate_level(raw.view_of()[split_at..], 1u8))
+    let ad = std.compress.deflate.adler32(raw)
+    zm.push_u32_be(ad)
+    let mix_png = wrap_multi_idat_rgb_png(w, h, zm, [2, 3, 17, 9999])
+    let mxs = blood_lanczos.pngio.scan(mix_png)?
+    let mx_dec = provide { std.tasks.Tasks.Deterministic } { decode_fast(mix_png, mxs)? }
+    let .RgbStrided { stride: mst, raw: mraw, .. } = mx_dec else { assert false; return }
+    assert mst == stride && mraw == got_raw
+}
+
+priv fn push_png_chunk(mut out: Vec<u8>, kind: [u8], body: [u8]) {
+    out.push_u32_be(body.len().to_u32())
+    let t0 = out.len()
+    out.push_bytes(kind)
+    out.push_bytes(body)
+    out.push_u32_be(std.hash.crc32_from(0u32, out.view_of()[t0..]))
+}
+
+priv fn build_custom_png(w: u32, h: u32, depth: u8, color: u8, interlace: u8, plte: [u8], trns: [u8], raw_rows: [u8]) -> Vec<u8> {
+    let png = Vec.new<u8>()
+    png.push_bytes(b"\x89PNG\r\n\x1a\n")
+    let ihdr = Vec.new<u8>()
+    ihdr.push_u32_be(w); ihdr.push_u32_be(h)
+    ihdr.push(depth); ihdr.push(color); ihdr.push(0u8); ihdr.push(0u8); ihdr.push(interlace)
+    push_png_chunk(mut png, b"IHDR", ihdr)
+    if !plte.is_empty() { push_png_chunk(mut png, b"PLTE", plte) }
+    if !trns.is_empty() { push_png_chunk(mut png, b"tRNS", trns) }
+    let z = std.compress.deflate.deflate_zlib_level(raw_rows, 1u8)
+    let half = z.len() / 2
+    push_png_chunk(mut png, b"IDAT", z.view_of()[0..half])
+    push_png_chunk(mut png, b"IDAT", z.view_of()[half..])
+    push_png_chunk(mut png, b"IEND", [])
+    png
+}
+
+test "decode_fast matches pngio.decode on palette, grey, grey+alpha, RGBA, 16-bit, tRNS, and Adam7 PNGs" {
+    // 1) Palette8 (ct=3, depth=8) with tRNS
+    let pal_raw: Vec<u8> = [0, 0, 1, 2, 0, 2, 1, 0]
+    let pal_png = build_custom_png(3, 2, 8, 3, 0, b"\xff\x00\x00\x00\xff\x00\x00\x00\xff", b"\xff\x80\x00", pal_raw)
+    let sp = blood_lanczos.pngio.scan(pal_png)?
+    let dp = provide { std.tasks.Tasks.Deterministic } { decode_fast(pal_png, sp)? }
+    let rp = blood_lanczos.pngio.decode(pal_png, sp)?
+    let .Rgba { pixels: pp, .. } = dp else { assert false; return }
+    assert pp == rp.pixels
+
+    // 2) Grey8 (ct=0, depth=8)
+    let g_raw: Vec<u8> = [0, 10, 80, 200, 0, 30, 120, 250]
+    let g_png = build_custom_png(3, 2, 8, 0, 0, [], [], g_raw)
+    let sg = blood_lanczos.pngio.scan(g_png)?
+    let dg = provide { std.tasks.Tasks.Deterministic } { decode_fast(g_png, sg)? }
+    let rg = blood_lanczos.pngio.decode(g_png, sg)?
+    let .Rgba { pixels: gp, .. } = dg else { assert false; return }
+    assert gp == rg.pixels
+
+    // 3) GreyAlpha8 (ct=4, depth=8)
+    let ga_raw: Vec<u8> = [0, 40, 255, 100, 128, 0, 200, 64, 10, 0]
+    let ga_png = build_custom_png(2, 2, 8, 4, 0, [], [], ga_raw)
+    let sga = blood_lanczos.pngio.scan(ga_png)?
+    let dga = provide { std.tasks.Tasks.Deterministic } { decode_fast(ga_png, sga)? }
+    let rga = blood_lanczos.pngio.decode(ga_png, sga)?
+    let .Rgba { pixels: gap, .. } = dga else { assert false; return }
+    assert gap == rga.pixels
+
+    // 4) RGBA8 (ct=6, depth=8)
+    let rgba_raw: Vec<u8> = [0, 1, 2, 3, 255, 4, 5, 6, 128, 0, 7, 8, 9, 0, 10, 11, 12, 200]
+    let rgba_png = build_custom_png(2, 2, 8, 6, 0, [], [], rgba_raw)
+    let sr = blood_lanczos.pngio.scan(rgba_png)?
+    let dr = provide { std.tasks.Tasks.Deterministic } { decode_fast(rgba_png, sr)? }
+    let rr = blood_lanczos.pngio.decode(rgba_png, sr)?
+    let .Rgba { pixels: rpx, .. } = dr else { assert false; return }
+    assert rpx == rr.pixels
+
+    // 5) 16-bit RGB (ct=2, depth=16)
+    let rgb16_raw: Vec<u8> = [0, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54]
+    let rgb16_png = build_custom_png(2, 1, 16, 2, 0, [], [], rgb16_raw)
+    let s16 = blood_lanczos.pngio.scan(rgb16_png)?
+    let d16 = provide { std.tasks.Tasks.Deterministic } { decode_fast(rgb16_png, s16)? }
+    let r16 = blood_lanczos.pngio.decode(rgb16_png, s16)?
+    let .Rgba { pixels: p16, .. } = d16 else { assert false; return }
+    assert p16 == r16.pixels
+
+    // 6) RGB8 with tRNS (ct=2, depth=8, has_trns=true -> falls back to RGBA path)
+    let trns_raw: Vec<u8> = [0, 1, 2, 3, 4, 5, 6]
+    let trns_png = build_custom_png(2, 1, 8, 2, 0, [], b"\x00\x01\x00\x02\x00\x03", trns_raw)
+    let st = blood_lanczos.pngio.scan(trns_png)?
+    let dt = provide { std.tasks.Tasks.Deterministic } { decode_fast(trns_png, st)? }
+    let rt = blood_lanczos.pngio.decode(trns_png, st)?
+    let .Rgba { pixels: pt, .. } = dt else { assert false; return }
+    assert pt == rt.pixels
+
+    // 7) Adam7 interlaced RGB8 (2x2: pass1 1x1, pass2 1x1, pass3 0, pass4 0, pass5 0, pass6 0, pass7 2x1)
+    let a7_raw: Vec<u8> = [
+        0, 10, 20, 30,             // pass 1 (0,0)
+        0, 40, 50, 60,             // pass 4 (1,0)
+        0, 70, 80, 90, 100, 110, 120, // pass 7 (0,1), (1,1)
+    ]
+    let a7_png = build_custom_png(2, 2, 8, 2, 1, [], [], a7_raw)
+    let sa7 = blood_lanczos.pngio.scan(a7_png)?
+    let da7 = provide { std.tasks.Tasks.Deterministic } { decode_fast(a7_png, sa7)? }
+    let ra7 = blood_lanczos.pngio.decode(a7_png, sa7)?
+    let .Rgba { pixels: pa7, .. } = da7 else { assert false; return }
+    assert pa7 == ra7.pixels
 }
