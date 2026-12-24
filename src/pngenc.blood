@@ -1137,7 +1137,7 @@ pub fn encode_rgba_par(
         let y1 = ((i + 1) * h64) / n_stripes
         jobs.push(StripeJob { y0, y1, is_last: i + 1 == n_stripes })
     }
-    let stripes = std.tasks.par_map(jobs, { job =>
+    let stripes = std.tasks.par_map_dynamic(jobs, 1u64, { job =>
         filter_and_compress_stripe(pixels, w64, rgb, job.y0, job.y1, job.is_last)
     })
     assemble_png(w, h, rgb, colour_chunks, move stripes)
@@ -1201,7 +1201,7 @@ priv fn run_fused_plan(
             let y1 = ((i + 1) * oh) / n_stripes
             jobs.push(StripeJob { y0, y1, is_last: i + 1 == n_stripes })
         }
-        std.tasks.par_map(jobs, { job =>
+        std.tasks.par_map_dynamic(jobs, 1u64, { job =>
             fused_opaque_stripe(plan, src, ow, job.y0, job.y1, job.is_last)
         })
     }
