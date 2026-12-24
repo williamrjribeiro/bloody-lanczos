@@ -38,10 +38,13 @@ in each section; this file is the ledger that explains them.
   - Rule used here: a change inside the noise is **"no clear effect"**. A gain in a
     case that the change cannot reach (for example an upscale getting faster from a
     change that only applies to downscales) is treated as noise.
-- **Round-3 per-commit figures are the coder's own (Gemini Neon)** until the
-  supervisor's independent run that builds and times every commit in one alternating
-  session. After that run the supervisor's figures become the main ones and this note
-  will say so.
+- **Main round-3 figures are the supervisor's independent run** (clean clone, every
+  commit built and timed in one alternating session; see "Independent timing of every
+  round-3 commit"). Gemini Neon's own per-commit figures are kept beside them and in
+  the round-3 entries for comparison.
+- **Independent run A/A** (same `9efd16e` binary twice): non-tiny scaling sum +0.6% (1T)
+  and +2.3% (8T); downscale sum +2.3% (1T) and +4.7% (8T); single cases up to about 6%
+  (1T) and about 10% (8T).
 - Signs: negative = faster, positive = slower.
 
 ### Terms used below
@@ -74,8 +77,9 @@ in each section; this file is the ledger that explains them.
 
 ## Summary table
 
-Round-3 effects are Gemini Neon's per-commit figures (non-tiny sums unless noted),
-pending the independent all-commits run. "Downscales" = the 4 shrinking cases.
+Round-3 columns give the supervisor's independent figures first, then Gemini Neon's own
+figure in brackets. Both are non-tiny sums against the effective parent unless noted.
+"Downscales" = the 4 shrinking cases. Round-2 figures are unchanged.
 
 | # | Technique | Round | Kept / undone | Scaling 1T | Scaling 8T | Whole command 1T / 8T | Commit |
 |---|---|---|---|---|---|---|---|
@@ -93,22 +97,22 @@ pending the independent all-commits run. "Downscales" = the 4 shrinking cases.
 | 12 | Pre-packed SIMD tap weights | 2 | undone | 0.964x-0.998x (no clear gain) | not recorded | not recorded | not committed (tested, reverted) |
 | 13 | LZ77 miss-skip (compression) | 2 | undone | ~0-2% | ~0-2% | files +1.5% on ui | not committed (tested, reverted) |
 | 14 | Round-2 `--lto thin` | 2 | not adopted | 0.985x-1.009x | 1.026x-1.099x | see left | build flag only |
-| 15 | Vertical: pre-sliced 6/4/1-tap accumulation for n != 6 | 3 | kept (provisional) | downscales -1.8%; all +0.6% | downscales -6.2%; all +0.3% | +1.2% / +0.7% | b18728d |
-| 16 | Vertical: hoist opaque check out of vert_emit_6 loop | 3 | undone | +12.8% | +6.6% | +4.8% / -1.1% | ad0fee8, reverted by fe3af9b |
-| 17 | Vertical: separate opaque 6-tap kernel | 3 | undone | +3.8% | +6.1% | -0.2% / +1.2% | 32315d3, reverted by 5a799f2 |
-| 18 | Horizontal: np == 6 specialisation, hoisted bounds checks | 3 | kept (provisional) | -0.5% (the -2 cases: -3.9%) | -0.8% (the -2 cases: -6.6%) | +0.2% / +0.3% | 9af7f3c |
-| 19 | Vertical: 2-row fused 6-tap emit | 3 | undone | +6.3% | +5.9% | +2.3% / +0.6% | 173160d, reverted by 79a4bea |
-| 20 | Horizontal: 8-row batching for all scales | 3 | undone | +1.3% (downscales -6.2%) | +0.6% (downscales -1.6%) | +0.7% / -0.7% | c973c0d, reverted by b9bdc29 |
-| 21 | Horizontal: 8-row batching for downscales only | 3 | kept (provisional, to recheck) | -4.8% claimed; downscales -5.1%; without diagram x5 -1.4% | -1.6%; downscales -3.1% | -2.6% / -0.1% | 2d8476d |
-| 22 | Ring row pitch padding (+192 B) | 3 | undone | +5.8% | -4.0% | +3.5% / +0.5% | dd5ee03, reverted by cdd637d |
-| 23 | Trim exact-zero tap weights | 3 | undone (no clear effect) | -1.6% | +1.7% | -2.3% / +0.3% | dba3b43, reverted by d933656 |
-| 24 | Dual accumulators in vertical 6-tap | 3 | undone (no clear effect, 2,276 pixels changed) | +1.7% | -2.2% | +1.0% / -1.2% | 84060d8, reverted by fd06ec3 |
-| 25 | Opaque emit: round-to-nearest-even | 3 | kept (provisional, 7,637 pixels changed by 1) | -9.3% | -4.4% | -2.0% / -1.9% | e9f781d |
-| 26 | Emit: pack 8 pixels in one 32-byte store | 3 | undone (no clear effect) | -1.5% | -0.7% | -1.0% / -0.4% | 47cbd09, reverted by 7dea8a3 |
-| 27 | Staging: unrolled widen_rgb_row_simd | 3 | undone | +1.6% (downscales +4.1%) | +2.0% (downscales +9.1%) | +0.5% / -0.2% | 9035f11, reverted by 1dc7ed2 |
-| 28 | Emit: drop redundant & 255 masks | 3 | undone (no clear effect) | -0.8% | +0.2% | +0.5% / +1.5% | 9def5cd, reverted by 83b45f0 |
-| 29 | Parallelism: size fused stripes by max(output, input) bytes | 3 | undone | +0.9% | +1.5% | -0.7% / +0.4% (files +0.4% to +2.0% on 3 downscales) | 4671ee9, reverted by c3d7db4 |
-| 30 | Vertical: fuse final 6-tap tile block into emit | 3 | undone (no clear effect) | -1.1% | -0.6% | -0.1% / +1.3% | db2661c, reverted by 72bf102 |
+| 15 | Vertical: pre-sliced 6/4/1-tap accumulation for n != 6 | 3 | kept (confirmed on 1T downscales) | -0.9% / down -5.2% [G: +0.6%, down -1.8%] | +1.0% / down +0.8% [G: +0.3%, down -6.2%] | -0.2% / -0.8% [G: +1.2% / +0.7%] | b18728d |
+| 16 | Vertical: hoist opaque check out of vert_emit_6 loop | 3 | undone | +6.0% [G: +12.8%] | +3.0% [G: +6.6%] | +2.3% / +1.0% [G: +4.8% / -1.1%] | ad0fee8, reverted by fe3af9b |
+| 17 | Vertical: separate opaque 6-tap kernel | 3 | undone | +5.1% [G: +3.8%] | +3.9% [G: +6.1%] | +0.8% / +1.0% [G: -0.2% / +1.2%] | 32315d3, reverted by 5a799f2 |
+| 18 | Horizontal: np == 6 specialisation, hoisted bounds checks | 3 | kept (confirmed) | -2.0% / down -3.1% [G: -0.5%, -2 cases -3.9%] | -1.0% / down -4.7% [G: -0.8%, -2 cases -6.6%] | -0.5% / -0.6% [G: +0.2% / +0.3%] | 9af7f3c |
+| 19 | Vertical: 2-row fused 6-tap emit | 3 | undone | +6.6% [G: +6.3%] | +6.4% [G: +5.9%] | +1.7% / +0.9% [G: +2.3% / +0.6%] | 173160d, reverted by 79a4bea |
+| 20 | Horizontal: 8-row batching for all scales | 3 | undone | -1.5% / down -4.4% [G: +1.3%, down -6.2%] | +2.0% / down +5.7% [G: +0.6%, down -1.6%] | -0.5% / +0.2% [G: +0.7% / -0.7%] | c973c0d, reverted by b9bdc29 |
+| 21 | Horizontal: 8-row batching for downscales only | 3 | kept (confirmed on downscales) | +0.5% / down -5.4% [G: -4.8%, down -5.1%] | -1.4% / down -3.7% [G: -1.6%, down -3.1%] | +0.0% / +0.7% [G: -2.6% / -0.1%] | 2d8476d |
+| 22 | Ring row pitch padding (+192 B) | 3 | undone | -0.3% [G: +5.8%] | +1.1% [G: -4.0%] | +0.8% / +0.2% [G: +3.5% / +0.5%] | dd5ee03, reverted by cdd637d |
+| 23 | Trim exact-zero tap weights | 3 | undone (no clear effect) | +1.2% [G: -1.6%] | +1.4% [G: +1.7%] | +0.3% / +0.3% [G: -2.3% / +0.3%] | dba3b43, reverted by d933656 |
+| 24 | Dual accumulators in vertical 6-tap | 3 | undone (no clear effect, 2,276 pixels changed) | -1.6% [G: +1.7%] | +1.0% [G: -2.2%] | +0.3% / +0.8% [G: +1.0% / -1.2%] | 84060d8, reverted by fd06ec3 |
+| 25 | Opaque emit: round-to-nearest-even | 3 | kept (confirmed on upscales; 21,553 pixels changed by 1 over all 457 outputs) | -9.1% [G: -9.3%] | -5.6% [G: -4.4%] | -1.8% / +0.6% [G: -2.0% / -1.9%] | e9f781d |
+| 26 | Emit: pack 8 pixels in one 32-byte store | 3 | undone (no clear effect) | -2.0% [G: -1.5%] | -2.4% [G: -0.7%] | -0.3% / -0.5% [G: -1.0% / -0.4%] | 47cbd09, reverted by 7dea8a3 |
+| 27 | Staging: unrolled widen_rgb_row_simd | 3 | undone | +0.1% [G: +1.6%] | +1.0% [G: +2.0%] | +0.2% / -0.9% [G: +0.5% / -0.2%] | 9035f11, reverted by 1dc7ed2 |
+| 28 | Emit: drop redundant & 255 masks | 3 | undone (no clear effect) | -2.7% [G: -0.8%] | -3.0% [G: +0.2%] | -1.1% / -0.4% [G: +0.5% / +1.5%] | 9def5cd, reverted by 83b45f0 |
+| 29 | Parallelism: size fused stripes by max(output, input) bytes | 3 | undone | -0.0% [G: +0.9%] | -1.2% [G: +1.5%] | -0.2% / -1.9% [G: -0.7% / +0.4%] | 4671ee9, reverted by c3d7db4 |
+| 30 | Vertical: fuse final 6-tap tile block into emit | 3 | undone (no clear effect) | -1.6% [G: -1.1%] | -2.1% [G: -0.6%] | -0.7% / -1.4% [G: -0.1% / +1.3%] | db2661c, reverted by 72bf102 |
 | 31 | Compiler: `--opt 1`, `--opt 2`, `--opt s` | 3 | no change needed | no clear effect | no clear effect | no clear effect | build flag only |
 | 32 | Compiler: `--opt z` | 3 | not adopted | no clear effect | no clear effect | 1T wall +3.9%, 8T wall +4.3% | build flag only |
 | 33 | Compiler: `--lto thin`, `--lto full` | 3 | not adopted | no clear effect | no clear effect | no clear effect | build flag only |
@@ -296,8 +300,9 @@ size; round 3 does not.
 
 Each experiment is one commit measured against its direct parent with alternating runs
 (1 warm-up + 7 rounds; 9def5cd used a 9-round confirmation). Ideas that did not help
-were committed, measured, then undone with a separate revert commit. All figures below
-are **Gemini Neon's own measurements** until the independent all-commits run.
+were committed, measured, then undone with a separate revert commit. Figures below are
+**Gemini Neon's own measurements**, kept for the record; the supervisor's independent
+figures for each commit are in the section after entry 30 and are the main ones.
 
 Research was done by DeepSeek V4.1 Flash Free, reading fast_image_resize, Pillow,
 pillow-simd, stb_image_resize2, zimg, avir/lancir, zenresize and a Zig resampler.
@@ -306,7 +311,7 @@ Peak memory changed by at most 0.1 MiB in every round-3 commit except the 8-row
 batching for all scales (#20), which is noted there. File sizes were unchanged except
 where a commit changed pixels.
 
-### 15. Vertical pass: pre-sliced 6/4/1-tap accumulation for n != 6 (`b18728d`) - kept (provisional)
+### 15. Vertical pass: pre-sliced 6/4/1-tap accumulation for n != 6 (`b18728d`) - kept (confirmed on 1 thread downscales by the independent run)
 
 - **What it does**: when the vertical pass needs a tap count other than 6 (mainly
   downscales), it used a generic loop with bounds checks. This replaces it with
@@ -320,6 +325,10 @@ where a commit changed pixels.
   Non-tiny sum: 1T +0.6%, 8T +0.3%; whole command +1.2% / +0.7%. 0 pixel diffs.
 - **Why kept**: consistent gains on downscales, which is where it applies. The overall
   sums show no clear effect.
+- **Independent recheck**: all four downscales faster on 1 thread (diagram -2 -6.0%,
+  ui -2 -7.8%, oversize -2 -6.2%, oversize -5 -3.6%; downscale sum -5.2%); on 8
+  threads the downscale sum was +0.8%, within that run's 8T noise. Non-tiny sum -0.9%
+  (1T), +1.0% (8T). Verdict: kept; the 1T downscale gain is clear, no net loss.
 
 ### 16. Vertical pass: hoist opaque check out of the vert_emit_6 loop (`ad0fee8`, reverted by `fe3af9b`) - undone
 
@@ -342,7 +351,7 @@ where a commit changed pixels.
   after another instead of interleaved. 0 pixel diffs.
 - **Why undone**: slower on opaque upscales.
 
-### 18. Horizontal pass: np == 6 specialisation and hoisted bounds checks (`9af7f3c`) - kept (provisional)
+### 18. Horizontal pass: np == 6 specialisation and hoisted bounds checks (`9af7f3c`) - kept (confirmed by the independent run)
 
 - **What it does**: the horizontal pass already had special code for 3 and 4 tap pairs.
   This adds an unrolled version for 6 tap pairs (used by -2 downscales) and checks the
@@ -354,6 +363,10 @@ where a commit changed pixels.
   8T -0.8%; whole command +0.2% / +0.3%. 0 pixel diffs.
 - **Why kept**: gains on the -2 cases where the new kernel applies; overall no clear
   effect.
+- **Independent recheck**: the three -2 downscales each faster: 1T diagram -2 -5.7%,
+  oversize -2 -4.8%, ui -2 -5.3%; 8T oversize -2 -5.6%, ui -2 -6.6%, diagram -2
+  -0.1%. -2 sum -4.9% (1T) / -4.8% (8T). Non-tiny sum -2.0% (1T) / -1.0% (8T).
+  Verdict: kept.
 
 ### 19. Vertical pass: 2-row fused 6-tap emit (`173160d`, reverted by `79a4bea`) - undone
 
@@ -381,7 +394,7 @@ where a commit changed pixels.
 - **Why undone**: the gain on downscales was outweighed by losses on wide upscales.
   The downscale gain led to the next, limited version.
 
-### 21. Horizontal pass: 8-row batching for downscales only (`2d8476d`) - kept (provisional, needs recheck)
+### 21. Horizontal pass: 8-row batching for downscales only (`2d8476d`) - kept (confirmed on downscales by the independent run)
 
 - **What it does**: the same 8-row batching as #20, but only when the output is
   narrower than the input (downscales), and never beyond the rows a stripe needs.
@@ -396,8 +409,12 @@ where a commit changed pixels.
   claimed overall gain is noise. Also ui_tab_picker -2 on 1 thread got 33.1% slower
   (0.71 -> 0.94 ms), which is far outside noise for a downscale, although 8T was
   +2.4%. 0 pixel diffs.
-- **Status**: kept by the coder. The independent all-commits run must recheck the
-  downscale cases and ui -2 on 1 thread before this verdict stands.
+- **Status**: kept by the coder.
+- **Independent recheck**: the four downscales together got 5.4% faster on 1 thread
+  and 3.7% faster on 8 threads. The claimed overall -4.8% was not reproduced: the
+  non-tiny sum was +0.5% (1T) and -1.4% (8T). ui_tab_picker -2 on 1 thread was +1.9%
+  (0.681 -> 0.694 ms), not +33%, so the +33% was a noise spike. Verdict: kept, for its
+  downscale gain.
 
 ### 22. Ring row pitch padding (`dd5ee03`, reverted by `cdd637d`) - undone
 
@@ -431,7 +448,7 @@ where a commit changed pixels.
   2,276 pixels** because the additions happen in a different order.
 - **Why undone**: no clear effect, and it changes pixels.
 
-### 25. Opaque emit: round-to-nearest-even (`e9f781d`) - kept (provisional, changes pixels)
+### 25. Opaque emit: round-to-nearest-even (`e9f781d`) - kept (confirmed by the independent run, changes pixels)
 
 - **What it does**: when turning the final float into a byte, the old code used a
   6-instruction rounding sequence. This uses the CPU's native conversion after adding a
@@ -445,6 +462,13 @@ where a commit changed pixels.
   Pillow check: max diff 1.
 - **Why kept**: clear gain beyond noise on upscales. Pixel change needs the full
   correctness check before merging.
+- **Independent recheck**: upscales -11.3% (1T) / -9.6% (8T); non-tiny sum -9.1% /
+  -5.6%. Downscales on 8 threads +4.2% (inside that run's 8T downscale-sum noise of 4.7%),
+  including logo x2 8T +20.6%, a 1.2 ms transparent case that this opaque-only change
+  does not touch, so that is noise. Verdict: kept.
+- **Full-corpus pixel check**: over all 457 outputs, 61 files differ from `9efd16e`,
+  21,553 pixels (0.004%), every changed value exactly 1 lower, all in opaque RGB
+  outputs. Gemini's 7,637 counted only its benchmark cases.
 
 ### 26. Emit: pack 8 pixels in one 32-byte store (`47cbd09`, reverted by `7dea8a3`) - undone, no clear effect
 
@@ -501,6 +525,100 @@ where a commit changed pixels.
   diffs.
 - **Why undone**: no clear effect.
 
+## Independent timing of every round-3 commit (supervisor, clean clone)
+
+This section holds the **main figures for round 3**. The supervisor cloned the repo into a clean
+directory, built `9efd16e` and every round-3 technique commit (kept and undone) from source with the
+default `blood build`, and timed all of them, plus a second copy of the `9efd16e` binary (the A/A pair),
+in one alternating session: 7 rounds, the order of the binaries shuffled at random in every round, on an
+otherwise idle machine (load average about 2 or less at the end, no other heavy job). Each figure is the
+median of the 7 rounds. The final code (`72bf102`, after the last revert) is the same code as `e9f781d`,
+and its binary is byte-identical to the `e9f781d` build.
+
+**Noise in this run (A/A pair, non-tiny sums):** scaling 1T +0.6%, 8T +2.3%; downscale sum 1T +2.3%,
+8T +4.7%; whole command 1T +0.2%, 8T -0.0%. Single cases moved by up to about 6% on 1 thread and up to
+about 10% on 8 threads with no change at all (8T: diagram -2 -10.2%, oversize -5 +8.7%, ui x2 +8.1%).
+So small 8-thread differences are not evidence either way.
+
+Each technique is compared with the code it was built on: its direct parent, or, when the parent was a
+revert, the commit whose code that revert restored ("effective parent").
+
+| # | Technique | Commit vs effective parent | Verdict after recheck | Scaling 1T all / downscales | Scaling 8T all / downscales | Whole command 1T / 8T |
+|---|---|---|---|---|---|---|
+| 15 | Vertical: pre-sliced 6/4/1-tap accumulation for n != 6 | `b18728d` vs `9efd16e` | kept (confirmed: 1T downscales -5.2%) | -0.9% / -5.2% | +1.0% / +0.8% | -0.2% / -0.8% |
+| 16 | Vertical: hoist opaque check out of vert_emit_6 loop | `ad0fee8` vs `b18728d` | undone (regression) | +6.0% / +2.1% | +3.0% / -4.1% | +2.3% / +1.0% |
+| 17 | Vertical: separate opaque 6-tap kernel | `32315d3` vs `b18728d` | undone (regression) | +5.1% / -0.6% | +3.9% / -1.1% | +0.8% / +1.0% |
+| 18 | Horizontal: np == 6 specialisation, hoisted bounds checks | `9af7f3c` vs `b18728d` | kept (confirmed: -2 cases ~-5%) | -2.0% / -3.1% | -1.0% / -4.7% | -0.5% / -0.6% |
+| 19 | Vertical: 2-row fused 6-tap emit | `173160d` vs `9af7f3c` | undone (regression) | +6.6% / +0.5% | +6.4% / +10.1% | +1.7% / +0.9% |
+| 20 | Horizontal: 8-row batching for all scales | `c973c0d` vs `9af7f3c` | undone | -1.5% / -4.4% | +2.0% / +5.7% | -0.5% / +0.2% |
+| 21 | Horizontal: 8-row batching for downscales only | `2d8476d` vs `9af7f3c` | kept (confirmed for downscales: -5.4% 1T / -3.7% 8T) | +0.5% / -5.4% | -1.4% / -3.7% | +0.0% / +0.7% |
+| 22 | Ring row pitch padding (+192 B) | `dd5ee03` vs `2d8476d` | undone | -0.3% / +3.9% | +1.1% / +2.6% | +0.8% / +0.2% |
+| 23 | Trim exact-zero tap weights | `dba3b43` vs `2d8476d` | undone (no clear effect) | +1.2% / +0.1% | +1.4% / +0.6% | +0.3% / +0.3% |
+| 24 | Dual accumulators in vertical 6-tap | `84060d8` vs `2d8476d` | undone (no clear effect, pixels changed) | -1.6% / +0.3% | +1.0% / +4.6% | +0.3% / +0.8% |
+| 25 | Opaque emit: round-to-nearest-even | `e9f781d` vs `2d8476d` | kept (confirmed on upscales: -11.3% 1T / -9.6% 8T) | -9.1% / -1.9% | -5.6% / +4.2% | -1.8% / +0.6% |
+| 26 | Emit: pack 8 pixels in one 32-byte store | `47cbd09` vs `e9f781d` | undone (no clear effect) | -2.0% / -1.2% | -2.4% / -4.2% | -0.3% / -0.5% |
+| 27 | Staging: unrolled widen_rgb_row_simd | `9035f11` vs `e9f781d` | undone | +0.1% / +3.5% | +1.0% / +1.6% | +0.2% / -0.9% |
+| 28 | Emit: drop redundant & 255 masks | `9def5cd` vs `e9f781d` | undone (no clear effect) | -2.7% / -1.2% | -3.0% / -5.3% | -1.1% / -0.4% |
+| 29 | Parallelism: size fused stripes by max(output, input) bytes | `4671ee9` vs `e9f781d` | undone | -0.0% / +1.5% | -1.2% / -0.9% | -0.2% / -1.9% |
+| 30 | Vertical: fuse final 6-tap tile block into emit | `db2661c` vs `e9f781d` | undone (no clear effect) | -1.6% / -1.4% | -2.1% / -5.5% | -0.7% / -1.4% |
+
+"all" = non-tiny sum (11 cases); "downscales" = the 4 shrinking cases. Negative = faster.
+
+**Absolute non-tiny sums in the same run (ms):**
+
+| Build | Scaling 1T | Scaling 8T | Whole command 1T | Whole command 8T |
+|---|---|---|---|---|
+| `9efd16e` (old) | 257.39 | 47.50 | 1143.4 | 440.5 |
+| `9efd16e` A/A copy | 259.06 | 48.61 | 1145.3 | 440.3 |
+| `b18728d` | 254.95 | 47.98 | 1141.5 | 437.0 |
+| `9af7f3c` | 249.88 | 47.51 | 1135.6 | 434.4 |
+| `2d8476d` | 251.05 | 46.87 | 1136.0 | 437.4 |
+| `e9f781d` = final code | 228.29 | 44.22 | 1115.4 | 440.1 |
+
+### Old (`9efd16e`), new (final code) and Pillow, 1 thread
+
+| case | scaling old | new | Pillow | whole command old | new | Pillow process (Pillow stages only) | peak MiB old | new | Pillow | bytes old | new | Pillow |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| diagram_sequence_dark -2 | 5.07 | 4.16 | 42.25 | 25.5 | 24.6 | 182.5 (131.5) | 10.8 | 11.1 | 49.0 | 150,264 | 150,264 | 156,685 |
+| diagram_sequence_dark x2 | 17.53 | 15.64 | 190.65 | 73.7 | 71.7 | 619.7 (562.9) | 13.7 | 13.7 | 110.0 | 1,183,177 | 1,183,176 | 1,264,082 |
+| diagram_sequence_dark x4 | 56.76 | 50.36 | 621.61 | 219.1 | 212.0 | 2086.2 (2010.7) | 21.5 | 21.4 | 308.4 | 3,439,400 | 3,439,424 | 3,553,637 |
+| diagram_sequence_dark x5 | 87.48 | 78.83 | 993.69 | 327.3 | 319.5 | 3114.0 (3030.7) | 26.5 | 26.5 | 465.0 | 4,704,069 | 4,704,094 | 4,778,254 |
+| logo_eof_softalpha x2 | 1.53 | 1.52 | 7.32 | 21.6 | 21.3 | 148.8 (92.4) | 5.7 | 5.9 | 27.7 | 220,744 | 220,744 | 191,635 |
+| oversize_c4_components -2 | 38.35 | 31.41 | 346.36 | 96.0 | 92.1 | 845.4 (763.0) | 56.1 | 56.3 | 207.4 | 451,697 | 451,681 | 463,781 |
+| oversize_c4_components -5 | 24.92 | 22.65 | 274.66 | 71.1 | 68.1 | 653.6 (569.0) | 55.2 | 55.6 | 173.5 | 151,400 | 151,400 | 153,151 |
+| ui_tab_picker -2 | 0.78 | 0.66 | 6.13 | 15.7 | 15.3 | 110.3 (61.5) | 5.7 | 5.7 | 28.1 | 57,723 | 57,718 | 58,613 |
+| ui_tab_picker x2 | 2.91 | 2.69 | 27.57 | 37.6 | 37.8 | 223.4 (170.1) | 5.9 | 5.9 | 37.2 | 486,544 | 486,547 | 460,249 |
+| ui_tab_picker x4 | 8.75 | 8.21 | 139.04 | 110.1 | 108.7 | 611.1 (548.4) | 9.1 | 9.1 | 65.8 | 1,604,669 | 1,604,666 | 1,179,330 |
+| ui_tab_picker x5 | 13.31 | 12.15 | 149.27 | 145.7 | 144.4 | 685.2 (629.7) | 10.6 | 10.6 | 89.9 | 2,167,530 | 2,167,528 | 1,550,626 |
+| icon_favicon16 x2 | 0.04 | 0.04 | 0.08 | 11.1 | 10.8 | 116.8 (48.1) | 5.7 | 5.7 | 25.1 | 2,392 | 2,392 | 2,303 |
+| icon_favicon16 x5 | 0.08 | 0.08 | 0.19 | 11.2 | 10.9 | 107.8 (49.9) | 5.7 | 5.7 | 25.0 | 8,804 | 8,804 | 9,057 |
+| **non-tiny sum (11 cases)** | **257.39** | **228.29** (-11.3%) | **2798.54** | **1143.4** | **1115.4** (-2.4%) | **9280.2 (8570.0)** | | | | | | |
+
+### Old (`9efd16e`), new (final code) and Pillow, 8 threads
+
+| case | scaling old | new | Pillow | whole command old | new | Pillow process (Pillow stages only) | peak MiB old | new | Pillow | bytes old | new | Pillow |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| diagram_sequence_dark -2 | 1.84 | 1.84 | 42.25 | 22.6 | 22.2 | 182.5 (131.5) | 15.9 | 16.8 | 49.0 | 150,264 | 150,264 | 156,685 |
+| diagram_sequence_dark x2 | 3.54 | 3.34 | 190.65 | 32.4 | 32.7 | 619.7 (562.9) | 25.8 | 25.7 | 110.0 | 1,183,177 | 1,183,176 | 1,264,082 |
+| diagram_sequence_dark x4 | 9.44 | 8.41 | 621.61 | 60.2 | 58.3 | 2086.2 (2010.7) | 37.6 | 37.5 | 308.4 | 3,439,400 | 3,439,424 | 3,553,637 |
+| diagram_sequence_dark x5 | 13.44 | 12.21 | 993.69 | 77.8 | 76.0 | 3114.0 (3030.7) | 43.7 | 43.7 | 465.0 | 4,704,069 | 4,704,094 | 4,778,254 |
+| logo_eof_softalpha x2 | 1.24 | 1.48 | 7.32 | 15.9 | 16.3 | 148.8 (92.4) | 8.5 | 8.7 | 27.7 | 220,744 | 220,744 | 191,635 |
+| oversize_c4_components -2 | 6.85 | 6.48 | 346.36 | 63.2 | 64.2 | 845.4 (763.0) | 65.9 | 69.4 | 207.4 | 451,697 | 451,681 | 463,781 |
+| oversize_c4_components -5 | 4.96 | 4.95 | 274.66 | 58.8 | 58.9 | 653.6 (569.0) | 62.3 | 63.9 | 173.5 | 151,400 | 151,400 | 153,151 |
+| ui_tab_picker -2 | 0.79 | 0.65 | 6.13 | 15.3 | 15.3 | 110.3 (61.5) | 5.7 | 5.7 | 28.1 | 57,723 | 57,718 | 58,613 |
+| ui_tab_picker x2 | 0.99 | 0.79 | 27.57 | 20.1 | 19.7 | 223.4 (170.1) | 12.2 | 12.2 | 37.2 | 486,544 | 486,547 | 460,249 |
+| ui_tab_picker x4 | 1.90 | 1.86 | 139.04 | 34.3 | 36.9 | 611.1 (548.4) | 19.6 | 19.8 | 65.8 | 1,604,669 | 1,604,666 | 1,179,330 |
+| ui_tab_picker x5 | 2.50 | 2.19 | 149.27 | 40.0 | 39.6 | 685.2 (629.7) | 22.5 | 22.5 | 89.9 | 2,167,530 | 2,167,528 | 1,550,626 |
+| icon_favicon16 x2 | 0.04 | 0.04 | 0.08 | 10.7 | 11.0 | 116.8 (48.1) | 5.7 | 5.7 | 25.1 | 2,392 | 2,392 | 2,303 |
+| icon_favicon16 x5 | 0.08 | 0.08 | 0.19 | 11.3 | 11.1 | 107.8 (49.9) | 5.7 | 5.8 | 25.0 | 8,804 | 8,804 | 9,057 |
+| **non-tiny sum (11 cases)** | **47.50** | **44.22** (-6.9%) | **2798.54** | **440.5** | **440.1** (-0.1%) | **9280.2 (8570.0)** | | | | | | |
+
+Pillow 13.0.0 ran on copies of the same images, one case at a time, median of 5 runs after 1 discarded
+run. "Pillow process" is the whole Python process wall time including interpreter start-up; the number in
+brackets is Pillow's own decode + resize + encode + write time. Pillow uses one thread. The scaling step
+is the fairest comparison: on the non-tiny sum the new build takes 228.3 ms (1T) / 44.2 ms (8T) against
+Pillow's 2,798.5 ms, about 12x / 63x less; old: 257.4 / 47.5 ms.
+
 ## Compiler settings (round 3)
 
 Tested by the supervisor on the `9efd16e` code, one setting at a time, all 12 builds
@@ -542,3 +660,76 @@ has measured numbers.
 - Column tiling of the vertical filter: zenresize documented it as a negative result.
 - AVX-512 / VNNI kernels written by hand: outside the x86-64-v3 default target (the v4/native builds above let the compiler use AVX-512 automatically).
 - Horizontal tap-count specialisation for other widths (np == 5, 7, 8): only np == 6 was tried (`9af7f3c`).
+
+### Compiler figures: which set is right
+
+Two sets of compiler figures were reported. They come from the **same** benchmark run
+(`/tmp/vampir-r3/cc_bench.csv`, 5 rounds); they differ only in how the 13 cases were
+combined into one number:
+
+- **Median of the per-case ratios** (each case counts the same): this is the earlier
+  report, "x86-64-v4/native about 3-6% faster" and "generic/v2 about 17-25x slower".
+- **Ratio of the summed times** (large cases weigh more): this is the table above.
+
+| Setting | 1T scaling, median of cases | 1T scaling, sum | 8T scaling, median of cases | 8T scaling, sum |
+|---|---|---|---|---|
+| A/A (default vs itself) | 1.008 | 0.989 | 0.989 | 0.964 |
+| `BLOOD_CPU=generic` | 26.3x | 26.7x | 18.2x | 19.6x |
+| `BLOOD_CPU=x86-64-v2` | 25.7x | 26.3x | 17.4x | 19.2x |
+| `BLOOD_CPU=x86-64-v4` | 0.963 | 0.945 | 0.934 | 0.896 |
+| `BLOOD_CPU=native` | 0.950 | 0.924 | 0.926 | 0.915 |
+
+Medians are over the 11 non-tiny cases. So the earlier "3-6%" is -3.7% (v4) and -5.0%
+(native) on 1 thread and -6.6% / -7.4% on 8 threads, and "17-25x" is the 8-thread end
+(~17-18x) to the 1-thread end (~26x) of the median ratios. Neither set is wrong; the
+sum ratio is larger for v4/native because the big diagram upscales gained more than the
+small cases. **The set used in this file is the ratio of sums** (the table above), to
+match how every other figure in this file is summed. Either way the conclusion is the
+same: v4 and native are a few percent faster here but need AVX-512 or this exact CPU,
+and generic/v2 lose AVX2 and are about 20-27x slower at scaling. The default stays
+x86-64-v3.
+
+## Final check of the round-3 result (supervisor, clean clone)
+
+Final code: `72bf102` (same code as `e9f781d`), on branch `opt-scale`, with the ledger
+commits `959fb28` and `acfae02` and this update on top. Built from a clean clone with
+the default `blood build` (x86-64-v3); the binary is byte-identical to the `e9f781d`
+build timed above. `9efd16e` was rebuilt the same way and matched the saved baseline
+binary.
+
+| Check | Result |
+|---|---|
+| `blood check`, `blood lint`, `blood test` | 67 of 67 tests pass; lint only reports the existing advice-level notes from the Blood standard library |
+| 472 size cases (59 images x 8 factors) | 457 ok with exactly the expected size, 15 refused as expected by the output limit, 0 failed |
+| Bad-input cases | 38 cases, 0 failed |
+| Pillow comparison (457 outputs, limits max <= 3, mean <= 0.5, <= 1% off by more than 1) | 427 pass, 30 fail, exactly the same 30 cases that already fail on `9efd16e` (grey/palette/16-bit images with transparency, tiny icons); no new failure. 11 comparisons changed slightly, all still passing (e.g. syn_gradient_256 -2 mean 0.382 -> 0.151) |
+| 1-thread vs 8-thread output files, final | byte-identical in all 516 files (59 sources + 457 outputs) |
+| Pixels vs `9efd16e` | 61 of 457 outputs differ, 21,553 of 541,148,131 pixels (0.0040%), every changed channel value exactly 1 lower, all in opaque RGB outputs; same at 1 and 8 threads. All of it comes from `e9f781d` (round-to-nearest-even ties); no other kept commit changed pixels |
+| File sizes vs `9efd16e` | 55 outputs differ by a few bytes (side effect of the pixel changes); total over all outputs 253,634,908 -> 253,635,069 bytes (+0.0001%). Largest relative changes are tiny synthetic files (syn_meta_text -2 207 -> 228 B) |
+| Peak memory vs `9efd16e` | unchanged within 0.1 MiB on upscales; downscales on 8 threads use more because of `2d8476d`'s extra ring rows: oversize -2 65.9 -> 69.4 MiB, oversize -5 62.3 -> 63.9 MiB, diagram -2 15.9 -> 16.8 MiB |
+| `unsafe` | none in `src/` |
+
+**What got worse:** nothing in the scaling step overall. On 8 threads, logo x2 (the
+transparent image, 1.2 ms) measured 1.24 -> 1.48 ms, and oversize -2 / -5 whole command
+on 8 threads 63.2 -> 64.2 / 58.8 -> 58.9 ms; these are inside the 8-thread noise. Peak
+memory on 8-thread downscales rose by up to 3.5 MiB (see table). A few files grew by a
+few bytes.
+
+## Projects read in round 3 (by DeepSeek V4.1 Flash Free) and what each contributed
+
+- [stb_image_resize2.h](https://github.com/nothings/stb/blob/master/deprecated/stb_image_resize2.h): tap-count-specialised vertical and horizontal kernels (#15, #18), ring padding (#22), zero-coefficient trimming (#23).
+- [zimg AVX2 resize](https://github.com/sekrit-twc/zimg/blob/master/src/zimg/resize/x86/resize_impl_avx2.cpp): specialised/unrolled kernels (#15), 8-row horizontal batching (#20, #21), dual accumulators (#24).
+- [pillow-simd horizontal convolution](https://github.com/uploadcare/pillow-simd/blob/simd/master/src/libImaging/ResampleSIMDHorizontalConv.c): structure of the horizontal pass (#18).
+- [fast_image_resize](https://github.com/Cykooz/fast_image_resize): zero-coefficient trimming (#23); fixed-point kernels (skipped, slow in round 2).
+- [avir / lancir](https://github.com/avaneev/avir/blob/master/lancir.h): work-aware stripe sizing (#29); cache-budget bands (skipped).
+- [Pillow Resample.c](https://github.com/python-pillow/Pillow/blob/main/src/libImaging/Resample.c): axis-order choice (skipped, not applicable).
+- [zenresize analysis](https://github.com/kornelski/zenresize): column tiling (skipped, reported negative result there).
+- A Zig resampler (TensorFold `resample.zig`): fixed-point kernels (skipped).
+
+Only techniques were taken; no third-party code was copied, built or run.
+
+**Log check:** in the T3 logs Gemini Neon's coding thread has 230 items (83 shell
+commands, 38 file reads, 27 file changes, 1 file search) and no web search or fetch;
+its reads were the Blood skill, the research notes, the repo and the local Blood
+sources. The 3 web searches and the downloads of source files were all in DeepSeek
+V4.1 Flash Free's research thread.
