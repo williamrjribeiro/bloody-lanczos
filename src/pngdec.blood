@@ -260,6 +260,7 @@ pub fn wave8_rgb_up_paeth(
         0, 1, 2, 16, 3, 4, 5, 16, 6, 7, 8, 16, 9, 10, 11, 16,
     ])
     let exp16 = std.simd.u8x16.from_array([0, 1, 2, 16, 3, 4, 5, 16, 6, 7, 8, 16, 9, 10, 11, 16])
+    let zero32 = std.simd.u8x32.splat(0u8)
     let x: u64 = 21
     let lim = row_bytes - 16
     let rlim = n - 16
@@ -270,6 +271,27 @@ pub fn wave8_rgb_up_paeth(
         let p1 = std.simd.u8x32.swizzle(pack_pair16(std.simd.u8x16.load(raw, r1 + x - 3), std.simd.u8x16.load(raw, r5 + x - 15)), exp_sh)
         let p2 = std.simd.u8x32.swizzle(pack_pair16(std.simd.u8x16.load(raw, r2 + x - 6), std.simd.u8x16.load(raw, r6 + x - 18)), exp_sh)
         let p3 = std.simd.u8x32.swizzle(pack_pair16(std.simd.u8x16.load(raw, r3 + x - 9), std.simd.u8x16.load(raw, r7 + x - 21)), exp_sh)
+
+        // Zero-residual copy-above fast path (inspired by ffpng):
+        // when all 96 residual bytes are 0 and left == upper_left (cur == diag),
+        // both Up and Paeth evaluate identically to `up` for all 4 diagonal steps,
+        // skipping the input transpose and all four Paeth evaluations.
+        if (((p0 | p1) | (p2 | p3) | (cur ^ diag)) != zero32).bitmask() == 0u32 {
+            let o0 = std.simd.u8x32.alignr(std.simd.u8x32.alignr(up_pair, up_pair, 4u32), cur, 28u32)
+            let o1 = std.simd.u8x32.alignr(std.simd.u8x32.alignr(up_pair, up_pair, 8u32), o0, 28u32)
+            let o2 = std.simd.u8x32.alignr(std.simd.u8x32.alignr(up_pair, up_pair, 12u32), o1, 28u32)
+            let o3 = std.simd.u8x32.alignr(up_pair, o2, 28u32)
+            diag = o3
+            cur = o3
+            let (w0, w1, w2, w3) = transpose_4x4(o0, o1, o2, o3)
+            store_pair12(mut raw, r0 + x, r4 + x - 12, w0)
+            store_pair12(mut raw, r1 + x - 3, r5 + x - 15, w1)
+            store_pair12(mut raw, r2 + x - 6, r6 + x - 18, w2)
+            store_pair12(mut raw, r3 + x - 9, r7 + x - 21, w3)
+            x += 12
+            continue
+        }
+
         let (d0, d1, d2, d3) = transpose_4x4(p0, p1, p2, p3)
 
         let up0 = std.simd.u8x32.alignr(std.simd.u8x32.alignr(up_pair, up_pair, 4u32), cur, 28u32)
@@ -558,8 +580,6 @@ priv fn unfilter_rgb_range(
                         let rb = base + k * stride + 1
                         unfilter_up_simd(mut raw, rb, rb - stride, row_bytes)
                     }
-                } else if up_mask == 0u8 {
-                    image.png_wave8_rgb(mut raw, base + 1, base + 1 - stride, stride, row_bytes, 4u8)
                 } else {
                     wave8_rgb_up_paeth(mut raw, base + 1, base + 1 - stride, stride, row_bytes, up_mask)
                 }
