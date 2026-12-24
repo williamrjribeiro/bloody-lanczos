@@ -142,6 +142,13 @@ figure in brackets. Both are non-tiny sums against the effective parent unless n
 | 53 | DEFLATE: skip `htbl3` updates on interior match positions and lazy steps | 4 | undone (slower and larger) | read +0.7% / -1.4% | save +2.4% / +5.0% (enc +2.1% / +4.3%) | +1.2% / +0.8% | 7ee7064, reverted by 392917b |
 | 54 | DEFLATE: tighten Balanced hash chain to (depth 3, lazy 5, nice 48, insert 12) | 4 | undone (failed Balanced<=Fast unit test; +9.88% worst >100 KiB) | read +1.5% / +6.6% | save -10.9% / -9.9% (enc -11.8% / -12.0%) | -5.4% / -0.4% | 884dc72, reverted by 5067e86 |
 | 55 | DEFLATE: tighten Balanced hash chain to (depth 4, lazy 6, nice 64, insert 16) | 4 | undone (failed Balanced<=Fast unit test; +9.84% worst >100 KiB) | read -0.6% / +0.4% | save -6.7% / -5.1% (enc -6.4% / -6.0%) | -4.1% / -1.3% | dae899d, reverted by f5097ce |
+| 56 | DEFLATE: PNG row-stride match hint (`at - row_stride`, LastPNG) | 4 | undone (no speedup; breaks size rule +10.25% on grey_chord_labels x5) | read -1.7% / +2.0% | save -1.0% / +1.1% (enc -1.2% / +2.1%) | -1.1% / +1.1% | 73c1dff, reverted by 9e714f8 |
+| 57 | PNG decode: try `image.png.try_soa_zlib_inflate_cap` (12/13-bit SoA) | 4 | undone (no measurable effect; benchmark ratios < 30%) | read +1.4% / +1.4% | save -0.4% / -0.5% | -0.5% / +0.2% | c56f8aa, reverted by 7c18d34 |
+| 58 | DEFLATE: pre-packed len/dist spelling tables + 3-literal 64-bit batching | 4 | undone (no measurable effect) | read -3.3% / +2.2% | save -1.1% / -1.8% (enc -1.0% / -1.7%) | -1.5% / -0.5% | 1e896e3, reverted by b83ae61 |
+| 59 | PNG filter: byte-subsampled 5-filter scoring (1/8 blocks) on scored RGB rows | 4 | undone (no measurable effect; ui x2 +3.8%) | read -0.2% / +0.0% | save -1.5% / -0.5% (enc -1.7% / -0.9%) | -1.6% / +0.7% | 5327dc4, reverted by 06252fd |
+| 60 | PNG decode: generalized 8-row mixed Up/Average/Paeth AVX2 wavefront | 4 | undone (no measurable effect on 9-round confirm) | read -4.1% / -1.5% (9-rd oversize -1.5% / +1.0%) | save +2.5% / +0.1% | +1.4% / -1.2% | 470ebfc, reverted by 78ede98 |
+| 61 | PNG encode: raise max stripes 16 -> 32 (128 KiB target) | 4 | undone (1T wall +2.9% / rs +7.2% outweighs 8T wall -2.4%) | read -0.3% / -1.5% | save +2.7% / -3.0% (enc +2.3% / -4.9%) | +2.9% / -2.4% | 14b227a, reverted by 97c6f46 |
+| 62 | PNG decode: record IDAT spans in `pngio.scan` (skip 2nd chunk walk) | 4 | undone (no measurable effect) | read +1.4% / +1.4% | save +1.4% / +1.3% | +1.0% / -1.6% | 4fc0955, reverted by f1953bb |
 
 Not listed as techniques: `1d7eca9` (benchmark harness script, no code change), the
 opaque alpha-lane correctness fix `aeac83d`, and the round-2 documentation commits
@@ -1025,6 +1032,91 @@ byte identity, and the size rule. Raw data lives in `results/opt3/changes.csv` a
   - 8T: read `+0.40%`, enc `116.55 -> 109.55` (`-6.01%`), save `145.17 -> 137.83` (`-5.06%`), wall `501.53 -> 494.86` (`-1.33%`).
 - **File size**: total `+1.584%`, worst >100 KiB `real/grey_chord_labels.png x5` (`+9.84%`), 13-case `+1.34%`. Failed existing `Balanced <= Fast` unit test (`4213 > 3913`).
 - **Verdict**: undone (failed existing unit test and razor-thin size margin).
+
+### 56. PNG row-stride match hint (`at - row_stride`) before hash-chain walk (`73c1dff`, reverted by `9e714f8`) - undone, no speedup & breaks size rule
+
+- **What it does**: passes the filtered PNG `row_stride` (`1 + 3*ow` / `1 + 4*ow`) into
+  `deflate_chunk_chain_into` and probes `data[at - row_stride]` before the hash table /
+  chain walk, short-circuiting matches `>= max_lazy` (skipping interior inserts) or
+  seeding `chain_find_match4`.
+- **Source**: [LastPNG `deflate/parse.rs`](https://github.com/homm/lastpng/blob/main/deflate/parse.rs).
+- **Effect** (11-case sums vs `9897209`, 7 rounds):
+  - 1T: read `116.75 -> 114.76` (`-1.70%`), enc `559.10 -> 552.63` (`-1.16%`), wr `29.39 -> 30.16` (`+2.61%`), save `588.50 -> 582.79` (`-0.97%`), wall `1159.85 -> 1147.22` (`-1.09%`).
+  - 8T: read `95.71 -> 97.65` (`+2.03%`), enc `106.79 -> 108.98` (`+2.05%`), wr `31.34 -> 30.62` (`-2.28%`), save `138.12 -> 139.60` (`+1.07%`), wall `467.15 -> 472.30` (`+1.10%`).
+- **File size**: total `253,635,069 -> 257,275,564` (`+1.435%`), **worst >100 KiB `real/grey_chord_labels.png x5` (`279,889 -> 308,582`, `+10.25%`, FAIL)**; 13-case bytes `+0.91%`.
+- **Verdict**: undone (no measurable speedup and broke size rule #2; on Up/Paeth-filtered PNG rows, identical vertical pixels already collapse to zero runs caught by `rle_len_simd`).
+
+### 57. Try `image.png.try_soa_zlib_inflate_cap` (12/13-bit SoA) before `inflate_into_exact` (`c56f8aa`, reverted by `7c18d34`) - undone, no measurable effect
+
+- **What it does**: tries Blood `pkg/image`'s 12/13-bit SoA literal-dominant inflater
+  (`image.png.try_soa_zlib_inflate_cap`, matching `inflate_rows_with_cap`'s `>= 30%`
+  compressed/raw ratio gate) before `std.compress.deflate.inflate_into_exact` in
+  `pngdec.decode_fast`.
+- **Source**: Blood `pkg/image/png/zlib/inflate.blood` (https://github.com/anomalyco/blood).
+- **Effect** (11-case sums vs `9e714f8`, 7 rounds):
+  - 1T: read `119.36 -> 121.07` (`+1.43%`), save `-0.36%`, wall `-0.53%`.
+  - 8T: read `100.17 -> 101.58` (`+1.41%`), save `-0.48%`, wall `+0.16%`.
+  - Extra 15-round alternating check on high-entropy `syn_photo_640x480 -2` (60.4% ratio, where SoA activates): 1T `decode_ms` `1.910 -> 1.897 ms` (`-0.7%`).
+- **File size**: unchanged (byte-identical).
+- **Verdict**: undone (none of the 13 benchmark PNGs exceed the 30% ratio gate — they range from 1.1% to 13.2% — and even at 60.4% ratio the gain was inside noise).
+
+### 58. Pre-packed len/dist spelling tables and 3-literal 64-bit batching (`1e896e3`, reverted by `b83ae61`) - undone, no measurable effect
+
+- **What it does**: precomputes a 259-entry `len_tbl` and 30-entry `dist_tbl` once per
+  block in `emit_dynamic_block` (2 table lookups per match instead of 8) and batches up
+  to 3 consecutive literals into one 64-bit `fast_put_slice` store.
+- **Source**: Blood `std/compress/deflate/encode/huff.blood` and [LastPNG `deflate/bitstream.rs`](https://github.com/homm/lastpng/blob/main/deflate/bitstream.rs).
+- **Effect** (11-case sums vs `7c18d34`, 7 rounds):
+  - 1T: read `-3.33%`, enc `607.37 -> 601.54` (`-0.96%`), save `637.16 -> 629.93` (`-1.14%`), wall `-1.46%`.
+  - 8T: read `+2.18%`, enc `122.59 -> 120.49` (`-1.72%`), save `152.83 -> 150.05` (`-1.82%`), wall `-0.52%`.
+- **File size**: unchanged (457/457 byte-identical to parent).
+- **Verdict**: undone (within A/A noise; `emit_dynamic_block` already used 64-bit `fast_put_slice` + 2-literal batching and Huffman spelling is ~8% of `encode_ms`).
+
+### 59. Byte-subsampled 5-filter scoring (1/8 blocks) on scored RGB rows (`5327dc4`, reverted by `06252fd`) - undone, no measurable effect
+
+- **What it does**: on the 1 in 8 scored RGB rows (`width >= 64`), scores one 32-byte
+  block every 256 bytes (1/8 of row bytes) using `u8x32` wrapped-delta sums to choose
+  `hint`, then emits once with `filter_rgb_direct`.
+- **Source**: [LastPNG `src/row_ops.rs`](https://github.com/homm/lastpng/blob/main/src/row_ops.rs) and [fpnge `SelectPredictorApprox`](https://github.com/veluca93/fpnge).
+- **Effect** (11-case sums vs `b83ae61`, 7 rounds):
+  - 1T: read `-0.16%`, enc `676.72 -> 665.30` (`-1.69%`), save `706.83 -> 696.19` (`-1.51%`), wall `-1.57%`.
+  - 8T: read `+0.01%`, enc `127.42 -> 126.26` (`-0.91%`), save `157.16 -> 156.40` (`-0.49%`), wall `+0.67%`.
+- **File size**: total `+1.204%`, worst >100 KiB `real/ui_tab_picker.png x2` (`+7.59%`, up from `+3.65%`), 13-case `+0.63%`.
+- **Verdict**: undone (within A/A noise while growing `ui_tab_picker x2` by `+3.8%`).
+
+### 60. Generalized 8-row mixed Up/Average/Paeth AVX2 wavefront (`470ebfc`, reverted by `78ede98`) - undone, no measurable effect
+
+- **What it does**: extends 8-row AVX2 diagonal-wavefront unfiltering to arbitrary mixes
+  of `Up` (2), `Average` (3), and `Paeth` (4) rows via two `boolx32` lane masks
+  (`wave8_rgb_up_avg_paeth`), keeping specialized paths when `avg_mask` is 0 or `0xff`.
+- **Source**: Round 4 research notes Reading #3.
+- **Effect** (vs `06252fd`):
+  - 7-round `bench4`: 1T read `125.23 -> 120.09` (`-4.11%`), wall `+1.41%`; 8T read `100.10 -> 98.58` (`-1.52%`), wall `-1.18%`.
+  - 9-round confirmation: `oversize -2` 1T `-1.48%` / 8T `+0.97%`; `poster_mushroom_guide -2` (194 Average rows) 1T `+1.06%` / 8T `-4.00%`.
+- **File size**: unchanged (byte-identical).
+- **Verdict**: undone (within noise; #47's SIMD 4-row wavefront and `i16x8` single-row Average/Paeth kernels already captured the speedup).
+
+### 61. Raise max stripes from 16 to 32 with 128 KiB target (`14b227a`, reverted by `97c6f46`) - undone, 1T regression
+
+- **What it does**: lowers the stripe target from 256 KiB to 128 KiB and raises the cap
+  from 16 to 32 in `encode_rgba_par` and `run_fused_plan` for finer 8T work-stealing.
+- **Source**: Round 4 research notes Saving #10.
+- **Effect** (9-round confirmation vs `78ede98`, `results/opt3/exp25_stripe32_confirm9.csv`):
+  - 1T: read `-0.33%`, **scale `298.68 -> 320.23` (`+7.22%`)**, enc `+2.34%`, save `+2.71%`, **wall `1254.07 -> 1290.86` (`+2.93%`)**.
+  - 8T: read `-1.46%`, enc `120.64 -> 114.70` (`-4.93%`), save `150.89 -> 146.33` (`-3.02%`), wall `508.75 -> 496.34` (`-2.44%`).
+- **File size**: total `+1.126%` (`+0.015%` vs parent), worst >100 KiB `+6.03%`, 13-case `+0.05%`. Peak RSS rose up to `+1.3 MiB` (`diagram x4`).
+- **Verdict**: undone (2x stripe allocations and vertical-tap boundary overlap regressed 1T wall `+2.93%` / scaling `+7.22%` and peak RSS for only `-2.44%` 8T wall).
+
+### 62. Record IDAT spans in `pngio.scan` to skip duplicate chunk walk (`4fc0955`, reverted by `f1953bb`) - undone, no measurable effect
+
+- **What it does**: records `IdatSpan` offsets/lengths and chunk-order flags during
+  `pngio.scan` so `pngdec.decode_fast` skips its second chunk walk.
+- **Source**: Round 4 research notes Reading #10.
+- **Effect** (11-case sums vs `97c6f46`, 7 rounds):
+  - 1T: read `118.19 -> 119.88` (`+1.43%`), save `+1.42%`, wall `+0.96%`.
+  - 8T: read `97.00 -> 98.37` (`+1.42%`), save `+1.34%`, wall `-1.63%`.
+- **File size**: unchanged (byte-identical).
+- **Verdict**: undone (within A/A noise; rescanning 33–142 chunk headers takes `< 0.01 ms`).
 
 Not listed as a speed technique: `d5a7989` (unit tests for mixed stored+compressed multi-IDAT fallback and varied PNG types: palette, grey, grey+alpha, RGBA, 16-bit, tRNS, Adam7; no expected speed effect).
 
