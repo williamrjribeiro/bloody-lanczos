@@ -534,33 +534,7 @@ priv fn emit_dynamic_block(
         }
     }
 
-    // Precompute `len_tbl[len]` = `((lbits + lex) << 32) | (lcode_rev | ((len - base) << lbits))`
-    // (256 entries once per block) and `dist_tbl[dcode]` = `(dbits << 48) | (dex << 40) | (dbase << 24) | dcode_rev`
-    // so every match token does 2 table lookups instead of 8.
-    let len_tbl = [0u64; 259]
-    for code in 0..29u64 {
-        let lc = lit_codes[257 + code]
-        let lbits = (lc & 31u32).to_u64()
-        let lrev = (lc >> 5u32).to_u64()
-        let lex = LEN_EXTRA[code].to_u64()
-        let base = LEN_BASE[code].to_u64()
-        let next = if code + 1 < 29 { LEN_BASE[code + 1].to_u64() } else { 259 }
-        let lw_shift = (lbits + lex) << 32
-        for l in base..next {
-            len_tbl[l] = lw_shift | lrev | ((l - base) << (lbits & 63))
-        }
-    }
-    let dist_tbl = [0u64; 30]
-    for dcode in 0..30u64 {
-        let dc = dist_codes[dcode]
-        let dbits = (dc & 31u32).to_u64()
-        let drev = (dc >> 5u32).to_u64()
-        let dex = DIST_EXTRA[dcode].to_u64()
-        let dbase = DIST_BASE[dcode].to_u64()
-        dist_tbl[dcode] = (dbits << 48) | ((dbits + dex) << 40) | (dbase << 24) | drev
-    }
-
-    // Fast slice-backed 64-bit token spelling loop (batches up to 3 consecutive literals into one store).
+    // Fast slice-backed 64-bit token spelling loop (batches pairs of consecutive literals into one store).
     let max_body_bytes = (dyn_bits + 7) / 8 + 24
     let _ = out.write_zeroed_u8(max_body_bytes, { mut dst =>
         let acc = bw.acc
@@ -579,37 +553,29 @@ priv fn emit_dynamic_block(
                         let lc1 = lit_codes[(tok1 & 255u32).to_u64()]
                         let w1 = (lc1 & 31u32).to_u64()
                         let v01 = (lc0 >> 5u32).to_u64() | ((lc1 >> 5u32).to_u64() << (w0 & 63))
-                        let w01 = w0 + w1
-                        if ti + 2 < nt {
-                            let tok2 = toks[ti + 2]
-                            if (tok2 & 0x8000_0000u32) == 0u32 {
-                                let lc2 = lit_codes[(tok2 & 255u32).to_u64()]
-                                let w2 = (lc2 & 31u32).to_u64()
-                                let v012 = v01 | ((lc2 >> 5u32).to_u64() << (w01 & 63))
-                                fast_put_slice(mut acc, mut nb, mut pos, mut dst, v012, w01 + w2)
-                                ti += 3
-                                continue
-                            }
-                        }
-                        fast_put_slice(mut acc, mut nb, mut pos, mut dst, v01, w01)
+                        fast_put_slice(mut acc, mut nb, mut pos, mut dst, v01, w0 + w1)
                         ti += 2
                         continue
                     }
                 }
                 fast_put_slice(mut acc, mut nb, mut pos, mut dst, (lc0 >> 5u32).to_u64(), w0)
             } else {
-                let len = (((tok >> 15u32) & 511u32).to_u64() + 3) & 511
-                let le = len_tbl[if len <= 258 { len } else { 258 }]
-                let lw = le >> 32
-                let lval = le & 0xffff_ffffu64
+                let lm3 = ((tok >> 15u32) & 511u32).to_u64()
+                let len = lm3 + 3
+                let lcode = LEN_CODE[len].to_u64()
+                let lc = lit_codes[257 + lcode]
+                let lex = LEN_EXTRA[lcode].to_u64()
+                let lbits = (lc & 31u32).to_u64()
+                let lval = (lc >> 5u32).to_u64() | ((len - LEN_BASE[lcode].to_u64()) << (lbits & 63))
                 let back = (tok & 0x7fffu32).to_u64()
                 let dist = back + 1
                 let dcode = dist_sym(dist)
-                let de = dist_tbl[dcode]
-                let dbits = de >> 48
-                let dw = (de >> 40) & 255u64
-                let dbase = (de >> 24) & 0xffffu64
-                let dval = (de & 0x00ff_ffffu64) | ((dist - dbase) << (dbits & 63))
+                let dc = dist_codes[dcode]
+                let dex = DIST_EXTRA[dcode].to_u64()
+                let dbits = (dc & 31u32).to_u64()
+                let dval = (dc >> 5u32).to_u64() | ((dist - DIST_BASE[dcode].to_u64()) << (dbits & 63))
+                let lw = lbits + lex
+                let dw = dbits + dex
                 // Combined length + extra + distance + extra <= 15 + 5 + 15 + 13 = 48 bits, fits in one 64-bit put.
                 fast_put_slice(mut acc, mut nb, mut pos, mut dst, lval | (dval << (lw & 63)), lw + dw)
             }
