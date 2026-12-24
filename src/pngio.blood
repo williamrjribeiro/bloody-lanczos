@@ -26,6 +26,8 @@ pub struct Scan {
     pub depth: u8
     pub color: u8
     pub interlace: u8
+    /// True if a `tRNS` chunk was present in the source PNG.
+    pub has_trns: bool = false
     /// Offset just past the IEND chunk; bytes after it are ignored.
     pub end: u64
     /// Complete `gAMA`, `cHRM`, `sRGB`, `iCCP` (colour sources only) and `cICP` chunks
@@ -168,6 +170,7 @@ pub fn scan(data: [u8]) -> Scan fails { Error } {
     let color: u8 = 0
     let depth: u8 = 0
     let palette: Option<u32> = .None
+    let has_trns = false
     let colour: Vec<u8> = []
     let at: u64 = 8
     loop {
@@ -196,13 +199,16 @@ pub fn scan(data: [u8]) -> Scan fails { Error } {
         }
         if t.eq(b"acTL") { fail Error.Animated }
         if t.eq(b"PLTE") { palette = image.png_plte_entries(color, depth, len) }
-        if t.eq(b"tRNS") && !image.png_trns_len_ok(color, len, palette) { fail Error.BadTransparency }
+        if t.eq(b"tRNS") {
+            if !image.png_trns_len_ok(color, len, palette) { fail Error.BadTransparency }
+            has_trns = true
+        }
         if is_colour_chunk(t) && !(grey && t.eq(b"iCCP")) { colour.push_bytes(data[at..end]) }
         if t.eq(b"IEND") { break }
         at = end
     }
     let .Some(s) = found else { fail Error.BadHeader { why: "no IHDR" } }
-    Scan { end: at + 12, colour_chunks: move colour, ..s }
+    Scan { has_trns, end: at + 12, colour_chunks: move colour, ..s }
 }
 
 /// The output fits what `image.png_encode` accepts, assuming RGBA8: at most

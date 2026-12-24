@@ -703,53 +703,22 @@ priv fn vert_emit_row(
     }
 }
 
-/// Resizes straight-alpha RGBA8 `src` (w*h*4 bytes, row-major) to out_w x out_h with Lanczos3,
-/// premultiplied internally. Returns straight-alpha RGBA8, out_w*out_h*4 bytes.
-pub fn resize_rgba(src: [u8], w: u32, h: u32, out_w: u32, out_h: u32) -> Vec<u8>
-    requires w > 0 && h > 0 && out_w > 0 && out_h > 0 && src.len() == w.to_u64() * h.to_u64() * 4
-{
-    resize_rgba_mode(src, w, h, out_w, out_h, opaque_fast(src))
-}
-
-/// Same as `resize_rgba`, taking a precomputed `opaque` flag (true when every source alpha == 255).
-pub fn resize_rgba_mode(src: [u8], w: u32, h: u32, out_w: u32, out_h: u32, opaque: bool) -> Vec<u8>
-    requires w > 0 && h > 0 && out_w > 0 && out_h > 0 && src.len() == w.to_u64() * h.to_u64() * 4
-{
-    let iw = w.to_u64()
-    let ih = h.to_u64()
-    let ow = out_w.to_u64()
-    let oh = out_h.to_u64()
-    if iw == ow && ih == oh {
-        let same = Vec.with_capacity<u8>(src.len())
-        same.push_bytes(src)
-        return same
-    }
-    let out = Vec.zeroed_u8(ow * oh * 4)
-    let need_h = iw != ow
-    let need_v = ih != oh
-    let htaps = lanczos3_taps(iw, ow)
-    let pm_stride = iw * 4 + 4
-    if !need_v {
-        let row = Vec.filled(pm_stride, 0.0f32)
-        let line = Vec.filled(ow * 4, 0.0f32)
-        for y in 0..ih {
-            premultiply_row_simd(src, y * iw * 4, iw, opaque, mut row, 0)
-            filter_1row_f32x8(row, htaps, mut line, 0)
-            unpremultiply_row_mode(line, ow, opaque, mut out, y * ow * 4)
-        }
-        return out
-    }
-    let vtaps = lanczos3_taps(ih, oh)
+/// Renders output rows `oy_start .. oy_end` into `band` (which holds `(oy_end - oy_start) * ow * 4`
+/// bytes) using a band-local ring buffer. Produces identical bytes to the single-band loop.
+priv fn resize_band_v(
+    src: [u8], iw: u64, ih: u64, ow: u64,
+    need_h: bool, opaque: bool, htaps: Taps, vtaps: Taps,
+    oy_start: u64, oy_end: u64, mut band: [u8],
+) {
     let rstride = ow * 4
-    // Extra +3 slots so a 4-row horizontal batch never overwrites live vertical-window rows.
+    let pm_stride = iw * 4 + 4
     let cap = vtaps.stride + 3
     let ring = Vec.filled(cap * rstride, 0.0f32)
     let pm4 = Vec.filled(pm_stride * 4, 0.0f32)
     let offs = Vec.filled(vtaps.stride, 0u64)
     let vw: [f32] = vtaps.weights
-    let out_stride = ow * 4
-    let next: u64 = 0
-    for oy in 0..oh {
+    let next: u64 = if oy_start < oy_end { vtaps.first[oy_start] } else { 0 }
+    for oy in oy_start..oy_end {
         let first = vtaps.first[oy]
         let n = vtaps.count[oy]
         if next < first {
@@ -786,8 +755,110 @@ pub fn resize_rgba_mode(src: [u8], w: u32, h: u32, out_w: u32, out_h: u32, opaqu
         for j in 0..n {
             offs[j] = ((first + j) % cap) * rstride
         }
-        let out_row = out.slice_mut(oy * out_stride, (oy + 1) * out_stride)
-        vert_emit_row(ring, offs, n, vw, oy * vtaps.stride, ow, opaque, mut out_row)
+        let local_y = oy - oy_start
+        vert_emit_row(ring, offs, n, vw, oy * vtaps.stride, ow, opaque, mut band[local_y * rstride..(local_y + 1) * rstride])
     }
+}
+
+/// Resizes straight-alpha RGBA8 `src` (w*h*4 bytes, row-major) to out_w x out_h with Lanczos3,
+/// premultiplied internally. Returns straight-alpha RGBA8, out_w*out_h*4 bytes.
+pub fn resize_rgba(src: [u8], w: u32, h: u32, out_w: u32, out_h: u32) -> Vec<u8>
+    requires w > 0 && h > 0 && out_w > 0 && out_h > 0 && src.len() == w.to_u64() * h.to_u64() * 4
+{
+    resize_rgba_mode(src, w, h, out_w, out_h, opaque_fast(src))
+}
+
+/// Same as `resize_rgba`, taking a precomputed `opaque` flag (true when every source alpha == 255).
+priv fn resize_rgba_mode(src: [u8], w: u32, h: u32, out_w: u32, out_h: u32, opaque: bool) -> Vec<u8>
+    requires w > 0 && h > 0 && out_w > 0 && out_h > 0 && src.len() == w.to_u64() * h.to_u64() * 4
+{
+    let iw = w.to_u64()
+    let ih = h.to_u64()
+    let ow = out_w.to_u64()
+    let oh = out_h.to_u64()
+    if iw == ow && ih == oh {
+        let same = Vec.with_capacity<u8>(src.len())
+        same.push_bytes(src)
+        return same
+    }
+    let out = Vec.zeroed_u8(ow * oh * 4)
+    let need_h = iw != ow
+    let need_v = ih != oh
+    let htaps = lanczos3_taps(iw, ow)
+    let pm_stride = iw * 4 + 4
+    if !need_v {
+        let row = Vec.filled(pm_stride, 0.0f32)
+        let line = Vec.filled(ow * 4, 0.0f32)
+        for y in 0..ih {
+            premultiply_row_simd(src, y * iw * 4, iw, opaque, mut row, 0)
+            filter_1row_f32x8(row, htaps, mut line, 0)
+            unpremultiply_row_mode(line, ow, opaque, mut out, y * ow * 4)
+        }
+        return out
+    }
+    let vtaps = lanczos3_taps(ih, oh)
+    let out_slice = out.view_of_mut()
+    resize_band_v(src, iw, ih, ow, need_h, opaque, htaps, vtaps, 0, oh, mut out_slice)
+    out
+}
+
+/// Multi-threaded Lanczos3 resize across `std.tasks.Tasks` workers.
+/// Falls back to single-threaded `resize_rgba_mode` when `Tasks.width() <= 1` or the image is small.
+/// Produces bit-identical output to `resize_rgba_mode` for any thread count.
+pub fn resize_rgba_par(src: [u8], w: u32, h: u32, out_w: u32, out_h: u32, opaque: bool) -> Vec<u8>
+    needs { std.tasks.Tasks }
+    requires w > 0 && h > 0 && out_w > 0 && out_h > 0 && src.len() == w.to_u64() * h.to_u64() * 4
+{
+    let iw = w.to_u64()
+    let ih = h.to_u64()
+    let ow = out_w.to_u64()
+    let oh = out_h.to_u64()
+    if iw == ow && ih == oh {
+        let same = Vec.with_capacity<u8>(src.len())
+        same.push_bytes(src)
+        return same
+    }
+    let work = ow * oh + iw * ih
+    if work < 65_536 || oh < 16 || std.tasks.Tasks.width() <= 1 {
+        if !opaque {
+            return resize_rgba(src, w, h, out_w, out_h)
+        }
+        return resize_rgba_mode(src, w, h, out_w, out_h, true)
+    }
+    let threads = std.tasks.Tasks.width()
+    let out = Vec.zeroed_u8(ow * oh * 4)
+    let need_h = iw != ow
+    let need_v = ih != oh
+    let htaps = lanczos3_taps(iw, ow)
+    let out_stride = ow * 4
+    // Target ~2x workers bands so dynamic work-stealing balances load while keeping
+    // band boundary overlap (~vtaps.stride rows) tiny relative to band height.
+    let target_bands = std.num.min<u64>(threads * 2, oh / 8)
+    let bands = std.num.max<u64>(target_bands, 1)
+    let band_rows = (oh + bands - 1) / bands
+    let chunk_bytes = band_rows * out_stride
+    if !need_v {
+        let pm_stride = iw * 4 + 4
+        let out_slice = out.view_of_mut()
+        std.tasks.par_for_chunks_mut(mut out_slice, chunk_bytes, { chunk_idx, mut band =>
+            let y0 = chunk_idx * band_rows
+            let rows = band.len() / out_stride
+            let row = Vec.filled(pm_stride, 0.0f32)
+            let line = Vec.filled(out_stride, 0.0f32)
+            for dy in 0..rows {
+                premultiply_row_simd(src, (y0 + dy) * iw * 4, iw, opaque, mut row, 0)
+                filter_1row_f32x8(row, htaps, mut line, 0)
+                unpremultiply_row_mode(line, ow, opaque, mut band, dy * out_stride)
+            }
+        })
+        return out
+    }
+    let vtaps = lanczos3_taps(ih, oh)
+    let out_slice = out.view_of_mut()
+    std.tasks.par_for_chunks_mut(mut out_slice, chunk_bytes, { chunk_idx, mut band =>
+        let oy0 = chunk_idx * band_rows
+        let rows = band.len() / out_stride
+        resize_band_v(src, iw, ih, ow, need_h, opaque, htaps, vtaps, oy0, oy0 + rows, mut band)
+    })
     out
 }

@@ -435,3 +435,31 @@ test "a 2-D impulse downscaled through both passes matches the float64 model" {
     assert check_grey(resize_rgba(src, 15, 10, 5, 3), b)
     assert check_grey(resize_rgba(src, 15, 10, 3, 2), c)
 }
+
+test "parallel resize matches single-threaded resize byte for byte" {
+    let w: u32 = 257
+    let h: u32 = 263
+    let src = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 4)
+    let s: u32 = 0x1357_9bdf
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            s = s ^ (s << 13)
+            s = s ^ (s >> 17)
+            s = s ^ (s << 5)
+            src.push((s & 255).to_u8())
+            src.push(((s >> 8) & 255).to_u8())
+            src.push(((s >> 16) & 255).to_u8())
+            src.push(if (x + y) % 7 == 0 { ((s >> 24) & 255).to_u8() } else { 255u8 })
+        }
+    }
+    let st_up = resize_rgba(src, w, h, w * 2, h * 2)
+    let st_dn = resize_rgba(src, w, h, 129, 132)
+    let (par_up, par_dn) = provide { std.tasks.PoolTasks } {
+        (
+            resize_rgba_par(src, w, h, w * 2, h * 2, false),
+            resize_rgba_par(src, w, h, 129, 132, false),
+        )
+    }
+    assert par_up == st_up
+    assert par_dn == st_dn
+}

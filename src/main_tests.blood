@@ -55,7 +55,7 @@ test "ms_text formats three decimals" {
 }
 
 test "run enlarges a PNG in memory" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.tasks.Tasks.Deterministic } {
         put_png("/pics/photo.png", gradient(7, 5, 255))?
         let before = std.sys.Fs.read("/pics/photo.png")?
         assert run(["/pics/photo.png", "3"]) == 0
@@ -69,7 +69,7 @@ test "run enlarges a PNG in memory" {
 }
 
 test "run shrinks with rounding and keeps alpha and colour chunks" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.tasks.Tasks.Deterministic } {
         let plain = image.png_encode(gradient(9, 3, 100))?
         let gama: Vec<u8> = []
         push_chunk(mut gama, b"gAMA", b"\x00\x00\xb1\x8f")
@@ -88,7 +88,7 @@ test "run shrinks with rounding and keeps alpha and colour chunks" {
 }
 
 test "run prints a timing line when asked" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.tasks.Tasks.Deterministic } {
         put_png("/t/x.png", gradient(4, 4, 255))?
         std.sys.Env.Test.set("BLOOD_LANCZOS_TIMING", "1")
         assert run(["/t/x.png", "2"]) == 0
@@ -101,7 +101,7 @@ test "run prints a timing line when asked" {
 
 /// Runs `args` on a MemFs holding one good PNG at /in/ok.png plus `extra` at /in/extra.png,
 /// and checks that no new file appeared; returns "code|stderr".
-priv fn failing_run(args: Vec<str>, extra: [u8]) -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Env } fails { std.sys.IoError, std.Malformed, image.Error } {
+priv fn failing_run(args: Vec<str>, extra: [u8]) -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, image.Error } {
     put_png("/in/ok.png", gradient(3, 3, 255))?
     std.sys.Fs.write("/in/extra.png", extra.to_vec())?
     let code = run(args)
@@ -113,30 +113,30 @@ priv fn failing_run(args: Vec<str>, extra: [u8]) -> str needs { std.sys.Fs, std.
 }
 
 test "usage errors exit 2 with a usage line" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.tasks.Tasks.Deterministic } {
         let r = failing_run(["/in/ok.png"], [])?
         assert r == "2|blood_lanczos: error: expected 2 arguments (an absolute .png path and a factor), got 1\n${cli.USAGE}\n"
     }
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.tasks.Tasks.Deterministic } {
         let r = failing_run(["in/ok.png", "2"], [])?
         assert r == "2|blood_lanczos: error: input path must be absolute (start with '/'): in/ok.png\n${cli.USAGE}\n"
     }
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.tasks.Tasks.Deterministic } {
         let r = failing_run(["/in/ok.png", "1"], [])?
         assert r == "2|blood_lanczos: error: invalid factor '1': must be one of 2, 3, 4, 5, -2, -3, -4, -5\n${cli.USAGE}\n"
     }
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.tasks.Tasks.Deterministic } {
         let r = failing_run(["/in/ok.gif", "2"], [])?
         assert r == "2|blood_lanczos: error: input path must end in .png: /in/ok.gif\n${cli.USAGE}\n"
     }
 }
 
 test "file errors exit 1" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.tasks.Tasks.Deterministic } {
         let r = failing_run(["/in/none.png", "2"], [])?
         assert r == "1|blood_lanczos: error: cannot read /in/none.png: no such file\n"
     }
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.tasks.Tasks.Deterministic } {
         std.sys.Fs.make_dir_all("/in/dir.png")?
         let code = run(["/in/dir.png", "2"])
         assert code == 1
@@ -145,22 +145,22 @@ test "file errors exit 1" {
 }
 
 test "content errors exit 1 and name the file" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.tasks.Tasks.Deterministic } {
         let r = failing_run(["/in/extra.png", "2"], b"hello, not a png")?
         assert r == "1|blood_lanczos: error: /in/extra.png: not a PNG file (bad signature)\n"
     }
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.tasks.Tasks.Deterministic } {
         let good = image.png_encode(gradient(3, 3, 255))?
         let r = failing_run(["/in/extra.png", "2"], good.view_of()[0..good.len() - 5])?
         assert r.starts_with("1|blood_lanczos: error: /in/extra.png: corrupt PNG: file is truncated")
     }
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.tasks.Tasks.Deterministic } {
         let bad = image.png_encode(gradient(3, 3, 255))?
         bad[45] = bad[45] ^ 1
         let r = failing_run(["/in/extra.png", "2"], bad)?
         assert r == "1|blood_lanczos: error: /in/extra.png: corrupt PNG: CRC mismatch in IDAT chunk\n"
     }
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.tasks.Tasks.Deterministic } {
         let plain = image.png_encode(gradient(3, 3, 255))?
         let actl: Vec<u8> = []
         push_chunk(mut actl, b"acTL", b"\x00\x00\x00\x01\x00\x00\x00\x00")
@@ -170,7 +170,7 @@ test "content errors exit 1 and name the file" {
 }
 
 test "output too large is refused from the header alone" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.tasks.Tasks.Deterministic } {
         // A header-only PNG claiming 20000 x 20000: x5 would be 10^10 pixels.
         let huge: Vec<u8> = []
         huge.push_bytes(pngio.SIGNATURE)
@@ -183,7 +183,7 @@ test "output too large is refused from the header alone" {
 }
 
 test "write failure leaves no output and no temp file" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.tasks.Tasks.Deterministic } {
         put_png("/w/a.png", gradient(3, 3, 255))?
         // A non-empty directory where the output should go makes the rename fail.
         std.sys.Fs.make_dir_all("/w/a_x2.png")?
@@ -243,7 +243,7 @@ priv fn chunk_names(png: [u8]) -> str {
 }
 
 test "a PNG split into more than 4096 IDAT chunks converts" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.tasks.Tasks.Deterministic } {
         let plain = image.png_encode(noise(64, 64))?
         // signature (8) + IHDR (25), then one IDAT, then IEND.
         let idat_len = (plain[33].to_u64() << 24) | (plain[34].to_u64() << 16) | (plain[35].to_u64() << 8) | plain[36].to_u64()
@@ -268,7 +268,7 @@ test "a PNG split into more than 4096 IDAT chunks converts" {
 }
 
 test "an output the encoder would refuse is refused before decoding" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.tasks.Tasks.Deterministic } {
         // 8192 x 8192 is exactly 64 Mi pixels, but 8192 RGBA rows of 1 + 4 * 8192 bytes are
         // over the encoder's 256 MiB.
         let r = failing_run(["/in/extra.png", "2"], header_only(4096, 4096))?
@@ -277,14 +277,14 @@ test "an output the encoder would refuse is refused before decoding" {
 }
 
 test "a huge IHDR with a large factor is refused without overflow" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.tasks.Tasks.Deterministic } {
         let r = failing_run(["/in/extra.png", "5"], header_only(2147483647, 2147483647))?
         assert r == "1|blood_lanczos: error: /in/extra.png: output image 10737418235x10737418235 is too large (the PNG encoder takes at most 67108864 pixels and 268435456 bytes of RGBA rows)\n"
     }
 }
 
 test "data after IEND is ignored" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.tasks.Tasks.Deterministic } {
         let png = image.png_encode(gradient(4, 4, 255))?
         png.push_bytes(b"trailing garbage after IEND")
         std.sys.Fs.make_dir_all("/e")?
@@ -296,7 +296,7 @@ test "data after IEND is ignored" {
 }
 
 test "iCCP is dropped for grey sources and kept for colour sources" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.tasks.Tasks.Deterministic } {
         // A 2 x 1 8-bit grey PNG; its IDAT is zlib of rows [0, 10, 200].
         let grey: Vec<u8> = []
         grey.push_bytes(pngio.SIGNATURE)
@@ -319,7 +319,7 @@ test "iCCP is dropped for grey sources and kept for colour sources" {
 }
 
 test "a stdout failure after the write says the file was written" {
-    provide { std.sys.MemFs, std.sys.Stdio.Full, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Full, std.sys.Env.Test, std.tasks.Tasks.Deterministic } {
         put_png("/s/a.png", gradient(3, 3, 255))?
         assert run(["/s/a.png", "2"]) == 1
         assert names("/s")? == "a.png a_x2.png"
@@ -328,14 +328,14 @@ test "a stdout failure after the write says the file was written" {
 }
 
 test "an invalid tRNS is reported as such" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.tasks.Tasks.Deterministic } {
         let plain = image.png_encode(gradient(3, 3, 128))?
         let trns: Vec<u8> = []
         push_chunk(mut trns, b"tRNS", b"\x00\x01")
         let r = failing_run(["/in/extra.png", "2"], pngio.insert_after_ihdr(move plain, trns))?
         assert r == "1|blood_lanczos: error: /in/extra.png: corrupt PNG: invalid tRNS chunk\n"
     }
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.tasks.Tasks.Deterministic } {
         let plain = image.png_encode(gradient(3, 3, 255))?
         let trns: Vec<u8> = []
         push_chunk(mut trns, b"tRNS", b"\x00\x01\x00\x02")

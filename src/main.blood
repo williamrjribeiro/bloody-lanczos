@@ -30,7 +30,7 @@ pub fn Timing.line(t: Timing) -> str {
 }
 
 /// Reads, checks, resizes and writes one image; returns the stage timings.
-pub fn convert(req: cli.Request) -> Timing needs { std.sys.Fs } fails { pngio.Error } {
+pub fn convert(req: cli.Request) -> Timing needs { std.sys.Fs, std.tasks.Tasks } fails { pngio.Error } {
     let bytes = pngio.read(req.input)?
     let info = pngio.scan(bytes)?
     let out_w = cli.scaled(info.w, req.factor)
@@ -39,7 +39,8 @@ pub fn convert(req: cli.Request) -> Timing needs { std.sys.Fs } fails { pngio.Er
     let t0 = std.perf.now_ns()
     let src = pngio.decode(bytes, info)?
     let t1 = std.perf.now_ns()
-    let px = resample.resize_rgba(src.pixels, src.w, src.h, out_w.to_u32(), out_h.to_u32())
+    let opaque = ((info.color == 0 || info.color == 2) && !info.has_trns) || resample.opaque_fast(src.pixels)
+    let px = resample.resize_rgba_par(src.pixels, src.w, src.h, out_w.to_u32(), out_h.to_u32(), opaque)
     let t2 = std.perf.now_ns()
     let png = pngio.encode(image.Image { w: out_w.to_u32(), h: out_h.to_u32(), pixels: move px }, info.colour_chunks)?
     let t3 = std.perf.now_ns()
@@ -59,7 +60,7 @@ priv fn say_error(msg: str) needs { std.sys.Stdio } {
 
 /// The whole program for `args` (without the program name): prints the output path on
 /// success, one error line (plus usage for usage errors) on failure; returns the exit status.
-pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
     let req = match try cli.parse(args) {
         .Ok(r) => r,
         .Err(e) => {
@@ -86,5 +87,7 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env 
 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
-    run(std.os.args())
+    provide { std.tasks.PoolTasks } {
+        run(std.os.args())
+    }
 }
