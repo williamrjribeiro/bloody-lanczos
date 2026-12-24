@@ -965,11 +965,8 @@ pub fn decode_fast(data: [u8], s: blood_lanczos.pngio.Scan) -> Decoded needs { s
                     } else {
                         spill.view_of()
                     }
-                    match image.png.try_fast_zlib_inflate(zbytes, expected, blood_lanczos.pngio.MAX_CHUNKS) {
-                        .Some(r) => r,
-                        .None => std.compress.deflate.inflate_into_exact(zbytes, expected, blood_lanczos.pngio.MAX_CHUNKS) catch {
-                            _ => fail blood_lanczos.pngio.Error.Corrupt,
-                        },
+                    std.compress.deflate.inflate_into_exact(zbytes, expected, blood_lanczos.pngio.MAX_CHUNKS) catch {
+                        _ => fail blood_lanczos.pngio.Error.Corrupt,
                     }
                 },
             }
