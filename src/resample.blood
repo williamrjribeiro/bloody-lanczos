@@ -640,69 +640,38 @@ priv fn vert_emit_6(
     }
     let octs = ow / 8
     let lim = octs * 32
-    if octs > 0 && out_row.len() >= lim {
+    if octs > 0 {
         let s0 = r0[0..lim]; let s1 = r1[0..lim]; let s2 = r2[0..lim]
         let s3 = r3[0..lim]; let s4 = r4[0..lim]; let s5 = r5[0..lim]
         let v0 = std.simd.f32x8.splat(w0); let v1 = std.simd.f32x8.splat(w1); let v2 = std.simd.f32x8.splat(w2)
         let v3 = std.simd.f32x8.splat(w3); let v4 = std.simd.f32x8.splat(w4); let v5 = std.simd.f32x8.splat(w5)
-        if opaque {
-            for g in 0..octs {
-                let k = g * 32
-                let a0 = v0 * std.simd.f32x8.load_slice(s0, k)
-                let a1 = v0 * std.simd.f32x8.load_slice(s0, k + 8)
-                let a2 = v0 * std.simd.f32x8.load_slice(s0, k + 16)
-                let a3 = v0 * std.simd.f32x8.load_slice(s0, k + 24)
-                a0 = std.simd.f32x8.fma(v1, std.simd.f32x8.load_slice(s1, k), a0)
-                a1 = std.simd.f32x8.fma(v1, std.simd.f32x8.load_slice(s1, k + 8), a1)
-                a2 = std.simd.f32x8.fma(v1, std.simd.f32x8.load_slice(s1, k + 16), a2)
-                a3 = std.simd.f32x8.fma(v1, std.simd.f32x8.load_slice(s1, k + 24), a3)
-                a0 = std.simd.f32x8.fma(v2, std.simd.f32x8.load_slice(s2, k), a0)
-                a1 = std.simd.f32x8.fma(v2, std.simd.f32x8.load_slice(s2, k + 8), a1)
-                a2 = std.simd.f32x8.fma(v2, std.simd.f32x8.load_slice(s2, k + 16), a2)
-                a3 = std.simd.f32x8.fma(v2, std.simd.f32x8.load_slice(s2, k + 24), a3)
-                a0 = std.simd.f32x8.fma(v3, std.simd.f32x8.load_slice(s3, k), a0)
-                a1 = std.simd.f32x8.fma(v3, std.simd.f32x8.load_slice(s3, k + 8), a1)
-                a2 = std.simd.f32x8.fma(v3, std.simd.f32x8.load_slice(s3, k + 16), a2)
-                a3 = std.simd.f32x8.fma(v3, std.simd.f32x8.load_slice(s3, k + 24), a3)
-                a0 = std.simd.f32x8.fma(v4, std.simd.f32x8.load_slice(s4, k), a0)
-                a1 = std.simd.f32x8.fma(v4, std.simd.f32x8.load_slice(s4, k + 8), a1)
-                a2 = std.simd.f32x8.fma(v4, std.simd.f32x8.load_slice(s4, k + 16), a2)
-                a3 = std.simd.f32x8.fma(v4, std.simd.f32x8.load_slice(s4, k + 24), a3)
-                a0 = std.simd.f32x8.fma(v5, std.simd.f32x8.load_slice(s5, k), a0)
-                a1 = std.simd.f32x8.fma(v5, std.simd.f32x8.load_slice(s5, k + 8), a1)
-                a2 = std.simd.f32x8.fma(v5, std.simd.f32x8.load_slice(s5, k + 16), a2)
-                a3 = std.simd.f32x8.fma(v5, std.simd.f32x8.load_slice(s5, k + 24), a3)
-                emit_8px_f32(a0, a1, a2, a3, true, mut out_row, k)
-            }
-        } else {
-            for g in 0..octs {
-                let k = g * 32
-                let a0 = v0 * std.simd.f32x8.load_slice(s0, k)
-                let a1 = v0 * std.simd.f32x8.load_slice(s0, k + 8)
-                let a2 = v0 * std.simd.f32x8.load_slice(s0, k + 16)
-                let a3 = v0 * std.simd.f32x8.load_slice(s0, k + 24)
-                a0 = std.simd.f32x8.fma(v1, std.simd.f32x8.load_slice(s1, k), a0)
-                a1 = std.simd.f32x8.fma(v1, std.simd.f32x8.load_slice(s1, k + 8), a1)
-                a2 = std.simd.f32x8.fma(v1, std.simd.f32x8.load_slice(s1, k + 16), a2)
-                a3 = std.simd.f32x8.fma(v1, std.simd.f32x8.load_slice(s1, k + 24), a3)
-                a0 = std.simd.f32x8.fma(v2, std.simd.f32x8.load_slice(s2, k), a0)
-                a1 = std.simd.f32x8.fma(v2, std.simd.f32x8.load_slice(s2, k + 8), a1)
-                a2 = std.simd.f32x8.fma(v2, std.simd.f32x8.load_slice(s2, k + 16), a2)
-                a3 = std.simd.f32x8.fma(v2, std.simd.f32x8.load_slice(s2, k + 24), a3)
-                a0 = std.simd.f32x8.fma(v3, std.simd.f32x8.load_slice(s3, k), a0)
-                a1 = std.simd.f32x8.fma(v3, std.simd.f32x8.load_slice(s3, k + 8), a1)
-                a2 = std.simd.f32x8.fma(v3, std.simd.f32x8.load_slice(s3, k + 16), a2)
-                a3 = std.simd.f32x8.fma(v3, std.simd.f32x8.load_slice(s3, k + 24), a3)
-                a0 = std.simd.f32x8.fma(v4, std.simd.f32x8.load_slice(s4, k), a0)
-                a1 = std.simd.f32x8.fma(v4, std.simd.f32x8.load_slice(s4, k + 8), a1)
-                a2 = std.simd.f32x8.fma(v4, std.simd.f32x8.load_slice(s4, k + 16), a2)
-                a3 = std.simd.f32x8.fma(v4, std.simd.f32x8.load_slice(s4, k + 24), a3)
-                a0 = std.simd.f32x8.fma(v5, std.simd.f32x8.load_slice(s5, k), a0)
-                a1 = std.simd.f32x8.fma(v5, std.simd.f32x8.load_slice(s5, k + 8), a1)
-                a2 = std.simd.f32x8.fma(v5, std.simd.f32x8.load_slice(s5, k + 16), a2)
-                a3 = std.simd.f32x8.fma(v5, std.simd.f32x8.load_slice(s5, k + 24), a3)
-                emit_8px_f32(a0, a1, a2, a3, false, mut out_row, k)
-            }
+        for g in 0..octs {
+            let k = g * 32
+            let a0 = v0 * std.simd.f32x8.load_slice(s0, k)
+            let a1 = v0 * std.simd.f32x8.load_slice(s0, k + 8)
+            let a2 = v0 * std.simd.f32x8.load_slice(s0, k + 16)
+            let a3 = v0 * std.simd.f32x8.load_slice(s0, k + 24)
+            a0 = std.simd.f32x8.fma(v1, std.simd.f32x8.load_slice(s1, k), a0)
+            a1 = std.simd.f32x8.fma(v1, std.simd.f32x8.load_slice(s1, k + 8), a1)
+            a2 = std.simd.f32x8.fma(v1, std.simd.f32x8.load_slice(s1, k + 16), a2)
+            a3 = std.simd.f32x8.fma(v1, std.simd.f32x8.load_slice(s1, k + 24), a3)
+            a0 = std.simd.f32x8.fma(v2, std.simd.f32x8.load_slice(s2, k), a0)
+            a1 = std.simd.f32x8.fma(v2, std.simd.f32x8.load_slice(s2, k + 8), a1)
+            a2 = std.simd.f32x8.fma(v2, std.simd.f32x8.load_slice(s2, k + 16), a2)
+            a3 = std.simd.f32x8.fma(v2, std.simd.f32x8.load_slice(s2, k + 24), a3)
+            a0 = std.simd.f32x8.fma(v3, std.simd.f32x8.load_slice(s3, k), a0)
+            a1 = std.simd.f32x8.fma(v3, std.simd.f32x8.load_slice(s3, k + 8), a1)
+            a2 = std.simd.f32x8.fma(v3, std.simd.f32x8.load_slice(s3, k + 16), a2)
+            a3 = std.simd.f32x8.fma(v3, std.simd.f32x8.load_slice(s3, k + 24), a3)
+            a0 = std.simd.f32x8.fma(v4, std.simd.f32x8.load_slice(s4, k), a0)
+            a1 = std.simd.f32x8.fma(v4, std.simd.f32x8.load_slice(s4, k + 8), a1)
+            a2 = std.simd.f32x8.fma(v4, std.simd.f32x8.load_slice(s4, k + 16), a2)
+            a3 = std.simd.f32x8.fma(v4, std.simd.f32x8.load_slice(s4, k + 24), a3)
+            a0 = std.simd.f32x8.fma(v5, std.simd.f32x8.load_slice(s5, k), a0)
+            a1 = std.simd.f32x8.fma(v5, std.simd.f32x8.load_slice(s5, k + 8), a1)
+            a2 = std.simd.f32x8.fma(v5, std.simd.f32x8.load_slice(s5, k + 16), a2)
+            a3 = std.simd.f32x8.fma(v5, std.simd.f32x8.load_slice(s5, k + 24), a3)
+            emit_8px_f32(a0, a1, a2, a3, opaque, mut out_row, k)
         }
     }
     let u0 = std.simd.f32x4.splat(w0); let u1 = std.simd.f32x4.splat(w1); let u2 = std.simd.f32x4.splat(w2)
