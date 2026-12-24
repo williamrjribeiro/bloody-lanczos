@@ -484,6 +484,125 @@ priv fn filter_4rows_f32x8(
     }
 }
 
+/// 8-row batched horizontal pass for downscales (`ow < iw`), sharing window and paired-weight
+/// loads across 8 padded source rows while keeping wide upscales on the smaller 4-row ring.
+priv fn filter_8rows_f32x8(
+    r0: [f32], r1: [f32], r2: [f32], r3: [f32],
+    r4: [f32], r5: [f32], r6: [f32], r7: [f32],
+    taps: Taps, mut dst: [f32],
+    o0: u64, o1: u64, o2: u64, o3: u64,
+    o4: u64, o5: u64, o6: u64, o7: u64,
+) {
+    let first: [u64] = taps.first
+    let count: [u64] = taps.count
+    let pw: [f32] = taps.pair_weights
+    let po: [u64] = taps.pair_off
+    let n = first.len()
+    let need = n * 4
+    let dlen = dst.len()
+    if n == 0 || count.len() < n || po.len() < n || need > dlen { return }
+    let dlim = dlen - need
+    if o0 > dlim || o1 > dlim || o2 > dlim || o3 > dlim || o4 > dlim || o5 > dlim || o6 > dlim || o7 > dlim { return }
+    let rlen0 = std.num.min<u64>(std.num.min<u64>(r0.len(), r1.len()), std.num.min<u64>(r2.len(), r3.len()))
+    let rlen1 = std.num.min<u64>(std.num.min<u64>(r4.len(), r5.len()), std.num.min<u64>(r6.len(), r7.len()))
+    let rlen = std.num.min<u64>(rlen0, rlen1)
+    let pwlen = pw.len()
+    let z = std.simd.f32x8.splat(0.0f32)
+    for x in 0..n {
+        let c = count[x]
+        let b = first[x] * 4
+        let np = (c + 1) >> 1
+        let flen = np * 8
+        let p_off = po[x]
+        let ox = x * 4
+        if np == 6 && b <= rlen && 48 <= rlen - b && p_off <= pwlen && 48 <= pwlen - p_off {
+            let sr0 = r0[b..b + 48]; let sr1 = r1[b..b + 48]; let sr2 = r2[b..b + 48]; let sr3 = r3[b..b + 48]
+            let sr4 = r4[b..b + 48]; let sr5 = r5[b..b + 48]; let sr6 = r6[b..b + 48]; let sr7 = r7[b..b + 48]
+            let sw = pw[p_off..p_off + 48]
+            let w0 = std.simd.f32x8.load_slice(sw, 0)
+            let s0 = w0 * std.simd.f32x8.load_slice(sr0, 0)
+            let s1 = w0 * std.simd.f32x8.load_slice(sr1, 0)
+            let s2 = w0 * std.simd.f32x8.load_slice(sr2, 0)
+            let s3 = w0 * std.simd.f32x8.load_slice(sr3, 0)
+            let s4 = w0 * std.simd.f32x8.load_slice(sr4, 0)
+            let s5 = w0 * std.simd.f32x8.load_slice(sr5, 0)
+            let s6 = w0 * std.simd.f32x8.load_slice(sr6, 0)
+            let s7 = w0 * std.simd.f32x8.load_slice(sr7, 0)
+            for p in 1..6u64 {
+                let off = p * 8
+                let w = std.simd.f32x8.load_slice(sw, off)
+                s0 = std.simd.f32x8.fma(w, std.simd.f32x8.load_slice(sr0, off), s0)
+                s1 = std.simd.f32x8.fma(w, std.simd.f32x8.load_slice(sr1, off), s1)
+                s2 = std.simd.f32x8.fma(w, std.simd.f32x8.load_slice(sr2, off), s2)
+                s3 = std.simd.f32x8.fma(w, std.simd.f32x8.load_slice(sr3, off), s3)
+                s4 = std.simd.f32x8.fma(w, std.simd.f32x8.load_slice(sr4, off), s4)
+                s5 = std.simd.f32x8.fma(w, std.simd.f32x8.load_slice(sr5, off), s5)
+                s6 = std.simd.f32x8.fma(w, std.simd.f32x8.load_slice(sr6, off), s6)
+                s7 = std.simd.f32x8.fma(w, std.simd.f32x8.load_slice(sr7, off), s7)
+            }
+            std.simd.f32x4.store_slice(fold_clamp_f32x8(s0), mut dst, o0 + ox)
+            std.simd.f32x4.store_slice(fold_clamp_f32x8(s1), mut dst, o1 + ox)
+            std.simd.f32x4.store_slice(fold_clamp_f32x8(s2), mut dst, o2 + ox)
+            std.simd.f32x4.store_slice(fold_clamp_f32x8(s3), mut dst, o3 + ox)
+            std.simd.f32x4.store_slice(fold_clamp_f32x8(s4), mut dst, o4 + ox)
+            std.simd.f32x4.store_slice(fold_clamp_f32x8(s5), mut dst, o5 + ox)
+            std.simd.f32x4.store_slice(fold_clamp_f32x8(s6), mut dst, o6 + ox)
+            std.simd.f32x4.store_slice(fold_clamp_f32x8(s7), mut dst, o7 + ox)
+        } else if np > 0 && b <= rlen && flen <= rlen - b && p_off <= pwlen && flen <= pwlen - p_off {
+            let sr0 = r0[b..b + flen]; let sr1 = r1[b..b + flen]; let sr2 = r2[b..b + flen]; let sr3 = r3[b..b + flen]
+            let sr4 = r4[b..b + flen]; let sr5 = r5[b..b + flen]; let sr6 = r6[b..b + flen]; let sr7 = r7[b..b + flen]
+            let sw = pw[p_off..p_off + flen]
+            let s0 = z; let s1 = z; let s2 = z; let s3 = z
+            let s4 = z; let s5 = z; let s6 = z; let s7 = z
+            for p in 0..np {
+                let off = p * 8
+                let w = std.simd.f32x8.load_slice(sw, off)
+                s0 = std.simd.f32x8.fma(w, std.simd.f32x8.load_slice(sr0, off), s0)
+                s1 = std.simd.f32x8.fma(w, std.simd.f32x8.load_slice(sr1, off), s1)
+                s2 = std.simd.f32x8.fma(w, std.simd.f32x8.load_slice(sr2, off), s2)
+                s3 = std.simd.f32x8.fma(w, std.simd.f32x8.load_slice(sr3, off), s3)
+                s4 = std.simd.f32x8.fma(w, std.simd.f32x8.load_slice(sr4, off), s4)
+                s5 = std.simd.f32x8.fma(w, std.simd.f32x8.load_slice(sr5, off), s5)
+                s6 = std.simd.f32x8.fma(w, std.simd.f32x8.load_slice(sr6, off), s6)
+                s7 = std.simd.f32x8.fma(w, std.simd.f32x8.load_slice(sr7, off), s7)
+            }
+            std.simd.f32x4.store_slice(fold_clamp_f32x8(s0), mut dst, o0 + ox)
+            std.simd.f32x4.store_slice(fold_clamp_f32x8(s1), mut dst, o1 + ox)
+            std.simd.f32x4.store_slice(fold_clamp_f32x8(s2), mut dst, o2 + ox)
+            std.simd.f32x4.store_slice(fold_clamp_f32x8(s3), mut dst, o3 + ox)
+            std.simd.f32x4.store_slice(fold_clamp_f32x8(s4), mut dst, o4 + ox)
+            std.simd.f32x4.store_slice(fold_clamp_f32x8(s5), mut dst, o5 + ox)
+            std.simd.f32x4.store_slice(fold_clamp_f32x8(s6), mut dst, o6 + ox)
+            std.simd.f32x4.store_slice(fold_clamp_f32x8(s7), mut dst, o7 + ox)
+        } else {
+            let k = x * taps.stride
+            let a0 = std.simd.f32x4.splat(0.0f32)
+            let a1 = a0; let a2 = a0; let a3 = a0
+            let a4 = a0; let a5 = a0; let a6 = a0; let a7 = a0
+            for j in 0..c {
+                let w = std.simd.f32x4.splat(taps.weights[k + j])
+                let p = b + j * 4
+                a0 = std.simd.f32x4.fma(w, std.simd.f32x4.load_slice(r0, p), a0)
+                a1 = std.simd.f32x4.fma(w, std.simd.f32x4.load_slice(r1, p), a1)
+                a2 = std.simd.f32x4.fma(w, std.simd.f32x4.load_slice(r2, p), a2)
+                a3 = std.simd.f32x4.fma(w, std.simd.f32x4.load_slice(r3, p), a3)
+                a4 = std.simd.f32x4.fma(w, std.simd.f32x4.load_slice(r4, p), a4)
+                a5 = std.simd.f32x4.fma(w, std.simd.f32x4.load_slice(r5, p), a5)
+                a6 = std.simd.f32x4.fma(w, std.simd.f32x4.load_slice(r6, p), a6)
+                a7 = std.simd.f32x4.fma(w, std.simd.f32x4.load_slice(r7, p), a7)
+            }
+            std.simd.f32x4.store_slice(std.simd.f32x4.clamp(a0, 0.0f32, 255.0f32), mut dst, o0 + ox)
+            std.simd.f32x4.store_slice(std.simd.f32x4.clamp(a1, 0.0f32, 255.0f32), mut dst, o1 + ox)
+            std.simd.f32x4.store_slice(std.simd.f32x4.clamp(a2, 0.0f32, 255.0f32), mut dst, o2 + ox)
+            std.simd.f32x4.store_slice(std.simd.f32x4.clamp(a3, 0.0f32, 255.0f32), mut dst, o3 + ox)
+            std.simd.f32x4.store_slice(std.simd.f32x4.clamp(a4, 0.0f32, 255.0f32), mut dst, o4 + ox)
+            std.simd.f32x4.store_slice(std.simd.f32x4.clamp(a5, 0.0f32, 255.0f32), mut dst, o5 + ox)
+            std.simd.f32x4.store_slice(std.simd.f32x4.clamp(a6, 0.0f32, 255.0f32), mut dst, o6 + ox)
+            std.simd.f32x4.store_slice(std.simd.f32x4.clamp(a7, 0.0f32, 255.0f32), mut dst, o7 + ox)
+        }
+    }
+}
+
 /// `floor(t) + BIAS` for every lane of `t` in `[0, 2^22)`, exactly: `t + BIAS` rounds to the
 /// nearest integer (ties to even), and one is taken back where that rounded up.
 @inline(always)
@@ -1112,11 +1231,13 @@ pub fn Plan.render_rows_pairs(
         }
         return
     }
-    let cap = plan.vtaps.stride + 3
+    let use_8 = plan.need_h && ow < iw
+    let cap = plan.vtaps.stride + (if use_8 { 7u64 } else { 3u64 })
     let ring = Vec.filled(cap * rstride, 0.0f32)
-    let pm4 = Vec.filled(pm_stride * 4, 0.0f32)
+    let pm = Vec.filled(pm_stride * (if use_8 { 8u64 } else { 4u64 }), 0.0f32)
     let offs = Vec.filled(plan.vtaps.stride, 0u64)
     let vw: [f32] = plan.vtaps.weights
+    let max_sy = std.num.min<u64>(ih, plan.vtaps.first[y1 - 1] + plan.vtaps.count[y1 - 1])
     let next = plan.vtaps.first[r_start]
     for oy in r_start..y1 {
         let first = plan.vtaps.first[oy]
@@ -1125,12 +1246,38 @@ pub fn Plan.render_rows_pairs(
             next = first
         }
         while next < first + n {
-            if plan.need_h && next + 4 <= ih && (next + 3) - first < cap {
-                stage_src_row(plan, src, next, mut pm4, 0)
-                stage_src_row(plan, src, next + 1, mut pm4, pm_stride)
-                stage_src_row(plan, src, next + 2, mut pm4, pm_stride * 2)
-                stage_src_row(plan, src, next + 3, mut pm4, pm_stride * 3)
-                let pv = pm4.view_of()
+            if use_8 && next + 8 <= max_sy && (next + 7) - first < cap {
+                stage_src_row(plan, src, next, mut pm, 0)
+                stage_src_row(plan, src, next + 1, mut pm, pm_stride)
+                stage_src_row(plan, src, next + 2, mut pm, pm_stride * 2)
+                stage_src_row(plan, src, next + 3, mut pm, pm_stride * 3)
+                stage_src_row(plan, src, next + 4, mut pm, pm_stride * 4)
+                stage_src_row(plan, src, next + 5, mut pm, pm_stride * 5)
+                stage_src_row(plan, src, next + 6, mut pm, pm_stride * 6)
+                stage_src_row(plan, src, next + 7, mut pm, pm_stride * 7)
+                let pv = pm.view_of()
+                let o0 = (next % cap) * rstride
+                let o1 = ((next + 1) % cap) * rstride
+                let o2 = ((next + 2) % cap) * rstride
+                let o3 = ((next + 3) % cap) * rstride
+                let o4 = ((next + 4) % cap) * rstride
+                let o5 = ((next + 5) % cap) * rstride
+                let o6 = ((next + 6) % cap) * rstride
+                let o7 = ((next + 7) % cap) * rstride
+                filter_8rows_f32x8(
+                    pv[0..pm_stride], pv[pm_stride..pm_stride * 2],
+                    pv[pm_stride * 2..pm_stride * 3], pv[pm_stride * 3..pm_stride * 4],
+                    pv[pm_stride * 4..pm_stride * 5], pv[pm_stride * 5..pm_stride * 6],
+                    pv[pm_stride * 6..pm_stride * 7], pv[pm_stride * 7..pm_stride * 8],
+                    plan.htaps, mut ring, o0, o1, o2, o3, o4, o5, o6, o7,
+                )
+                next += 8
+            } else if plan.need_h && next + 4 <= max_sy && (next + 3) - first < cap {
+                stage_src_row(plan, src, next, mut pm, 0)
+                stage_src_row(plan, src, next + 1, mut pm, pm_stride)
+                stage_src_row(plan, src, next + 2, mut pm, pm_stride * 2)
+                stage_src_row(plan, src, next + 3, mut pm, pm_stride * 3)
+                let pv = pm.view_of()
                 let o0 = (next % cap) * rstride
                 let o1 = ((next + 1) % cap) * rstride
                 let o2 = ((next + 2) % cap) * rstride
@@ -1144,8 +1291,8 @@ pub fn Plan.render_rows_pairs(
             } else {
                 let at = (next % cap) * rstride
                 if plan.need_h {
-                    stage_src_row(plan, src, next, mut pm4, 0)
-                    filter_1row_f32x8(pm4.view_of()[0..pm_stride], plan.htaps, mut ring, at)
+                    stage_src_row(plan, src, next, mut pm, 0)
+                    filter_1row_f32x8(pm.view_of()[0..pm_stride], plan.htaps, mut ring, at)
                 } else {
                     stage_src_row(plan, src, next, mut ring, at)
                 }
@@ -1175,14 +1322,17 @@ priv fn resize_band_v(
     need_h: bool, opaque: bool, htaps: Taps, vtaps: Taps,
     oy_start: u64, oy_end: u64, mut band: [u8],
 ) {
+    if oy_start >= oy_end { return }
     let rstride = ow * 4
     let pm_stride = iw * 4 + 4
-    let cap = vtaps.stride + 3
+    let use_8 = need_h && ow < iw
+    let cap = vtaps.stride + (if use_8 { 7u64 } else { 3u64 })
     let ring = Vec.filled(cap * rstride, 0.0f32)
-    let pm4 = Vec.filled(pm_stride * 4, 0.0f32)
+    let pm = Vec.filled(pm_stride * (if use_8 { 8u64 } else { 4u64 }), 0.0f32)
     let offs = Vec.filled(vtaps.stride, 0u64)
     let vw: [f32] = vtaps.weights
-    let next: u64 = if oy_start < oy_end { vtaps.first[oy_start] } else { 0 }
+    let max_sy = std.num.min<u64>(ih, vtaps.first[oy_end - 1] + vtaps.count[oy_end - 1])
+    let next = vtaps.first[oy_start]
     for oy in oy_start..oy_end {
         let first = vtaps.first[oy]
         let n = vtaps.count[oy]
@@ -1190,12 +1340,38 @@ priv fn resize_band_v(
             next = first
         }
         while next < first + n {
-            if need_h && next + 4 <= ih && (next + 3) - first < cap {
-                premultiply_row_simd(src, next * iw * 4, iw, opaque, mut pm4, 0)
-                premultiply_row_simd(src, (next + 1) * iw * 4, iw, opaque, mut pm4, pm_stride)
-                premultiply_row_simd(src, (next + 2) * iw * 4, iw, opaque, mut pm4, pm_stride * 2)
-                premultiply_row_simd(src, (next + 3) * iw * 4, iw, opaque, mut pm4, pm_stride * 3)
-                let pv = pm4.view_of()
+            if use_8 && next + 8 <= max_sy && (next + 7) - first < cap {
+                premultiply_row_simd(src, next * iw * 4, iw, opaque, mut pm, 0)
+                premultiply_row_simd(src, (next + 1) * iw * 4, iw, opaque, mut pm, pm_stride)
+                premultiply_row_simd(src, (next + 2) * iw * 4, iw, opaque, mut pm, pm_stride * 2)
+                premultiply_row_simd(src, (next + 3) * iw * 4, iw, opaque, mut pm, pm_stride * 3)
+                premultiply_row_simd(src, (next + 4) * iw * 4, iw, opaque, mut pm, pm_stride * 4)
+                premultiply_row_simd(src, (next + 5) * iw * 4, iw, opaque, mut pm, pm_stride * 5)
+                premultiply_row_simd(src, (next + 6) * iw * 4, iw, opaque, mut pm, pm_stride * 6)
+                premultiply_row_simd(src, (next + 7) * iw * 4, iw, opaque, mut pm, pm_stride * 7)
+                let pv = pm.view_of()
+                let o0 = (next % cap) * rstride
+                let o1 = ((next + 1) % cap) * rstride
+                let o2 = ((next + 2) % cap) * rstride
+                let o3 = ((next + 3) % cap) * rstride
+                let o4 = ((next + 4) % cap) * rstride
+                let o5 = ((next + 5) % cap) * rstride
+                let o6 = ((next + 6) % cap) * rstride
+                let o7 = ((next + 7) % cap) * rstride
+                filter_8rows_f32x8(
+                    pv[0..pm_stride], pv[pm_stride..pm_stride * 2],
+                    pv[pm_stride * 2..pm_stride * 3], pv[pm_stride * 3..pm_stride * 4],
+                    pv[pm_stride * 4..pm_stride * 5], pv[pm_stride * 5..pm_stride * 6],
+                    pv[pm_stride * 6..pm_stride * 7], pv[pm_stride * 7..pm_stride * 8],
+                    htaps, mut ring, o0, o1, o2, o3, o4, o5, o6, o7,
+                )
+                next += 8
+            } else if need_h && next + 4 <= max_sy && (next + 3) - first < cap {
+                premultiply_row_simd(src, next * iw * 4, iw, opaque, mut pm, 0)
+                premultiply_row_simd(src, (next + 1) * iw * 4, iw, opaque, mut pm, pm_stride)
+                premultiply_row_simd(src, (next + 2) * iw * 4, iw, opaque, mut pm, pm_stride * 2)
+                premultiply_row_simd(src, (next + 3) * iw * 4, iw, opaque, mut pm, pm_stride * 3)
+                let pv = pm.view_of()
                 let o0 = (next % cap) * rstride
                 let o1 = ((next + 1) % cap) * rstride
                 let o2 = ((next + 2) % cap) * rstride
@@ -1209,8 +1385,8 @@ priv fn resize_band_v(
             } else {
                 let at = (next % cap) * rstride
                 if need_h {
-                    premultiply_row_simd(src, next * iw * 4, iw, opaque, mut pm4, 0)
-                    filter_1row_f32x8(pm4.view_of()[0..pm_stride], htaps, mut ring, at)
+                    premultiply_row_simd(src, next * iw * 4, iw, opaque, mut pm, 0)
+                    filter_1row_f32x8(pm.view_of()[0..pm_stride], htaps, mut ring, at)
                 } else {
                     premultiply_row_simd(src, next * iw * 4, iw, opaque, mut ring, at)
                 }
