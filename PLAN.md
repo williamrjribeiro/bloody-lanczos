@@ -32,8 +32,10 @@ each pass. So small (+-1..2) differences are expected.
   content is still checked by signature. Factor is exactly one of the strings `2 3 4 5 -2 -3 -4 -5` (no `+2`, no `02`).
 - Output size per axis: factor `k > 0`: `n * k`. Factor `-k`: `max(1, floor((2n + k) / (2k)))`, i.e. `n / k`
   rounded to nearest, halves rounded up, never below 1 pixel.
-- Output limit: refuse (before any allocation) if the output would exceed 134,217,728 pixels (128 Mi), which keeps
-  peak memory around 2-3 GB on this 16 GB machine. Input limit: `image.Caps.default()` (32 M pixels).
+- Output limit (revised during integration): `image.png_encode` refuses rasters over 67,108,864 pixels
+  (`image.MAX_RASTER_PIXELS`) or over 268,435,456 bytes of RGBA rows (`h * (1 + 4w)`), so the tool checks exactly that
+  rule (assuming alpha) from IHDR before decoding, overflow-safe. Input limit: `image.Caps.default()` (32,000,000
+  pixels); chunk cap raised to file-size/12 so libpng files with many 8 KiB IDATs decode.
 - Output name: `<stem>_x<k>.png` / `<stem>_div<k>.png` in the source folder, where `<stem>` is the file name without
   its final `.png` (any case) extension. Written to `<out>.tmp-<pid-or-random>` in the same folder, then renamed;
   the temp file is removed on failure. The source is opened read-only and never written. If the output name equals
@@ -44,9 +46,10 @@ each pass. So small (+-1..2) differences are expected.
     resampling: output is always 8 bits per channel.
   - Output colour type: RGB8 if every output pixel is opaque, else RGBA8 (that is what `image.png_encode` writes).
     Greyscale/palette inputs therefore come out as RGB(A); pixels are correct, file may be larger.
-  - Animated PNG (`acTL` chunk before `IDAT`): REFUSED with a clear message (we would silently drop frames).
+  - Animated PNG (`acTL` chunk anywhere before `IEND`): REFUSED with a clear message (we would silently drop frames).
   - Colour metadata `gAMA`, `cHRM`, `sRGB`, `iCCP`, `cICP` are copied to the output unchanged (resampling happens on
-    the encoded values, like Pillow). All other ancillary chunks (`tEXt`, `zTXt`, `iTXt`, `pHYs`, `eXIf`, `tIME`,
+    the encoded values, like Pillow), except that `iCCP` is dropped for grey sources (a GRAY profile is invalid in
+    the RGB output). Bytes after `IEND` are ignored. An invalid `tRNS` is refused as corrupt. All other ancillary chunks (`tEXt`, `zTXt`, `iTXt`, `pHYs`, `eXIf`, `tIME`,
     `bKGD`, `sBIT`, `hIST`, `sPLT`...) are dropped and the README says so.
   - Corrupt / truncated / bad CRC / not a PNG: refused, exit 1, nothing written.
 - Exit codes: 0 success; 2 usage errors (argument count, relative path, bad factor); 1 everything else (missing file,
