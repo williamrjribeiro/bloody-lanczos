@@ -662,11 +662,11 @@ priv fn emit_8px_f32(
     opaque: bool, mut out: [u8], at: u64,
 ) {
     if opaque {
-        let half = std.simd.f32x8.splat(0.5f32)
-        let b0 = floor_biased(std.simd.f32x8.clamp(v0, 0.0f32, 255.0f32) + half)
-        let b1 = floor_biased(std.simd.f32x8.clamp(v1, 0.0f32, 255.0f32) + half)
-        let b2 = floor_biased(std.simd.f32x8.clamp(v2, 0.0f32, 255.0f32) + half)
-        let b3 = floor_biased(std.simd.f32x8.clamp(v3, 0.0f32, 255.0f32) + half)
+        let bias = std.simd.f32x8.splat(BIAS)
+        let b0 = std.simd.f32x8.clamp(v0, 0.0f32, 255.0f32) + bias
+        let b1 = std.simd.f32x8.clamp(v1, 0.0f32, 255.0f32) + bias
+        let b2 = std.simd.f32x8.clamp(v2, 0.0f32, 255.0f32) + bias
+        let b3 = std.simd.f32x8.clamp(v3, 0.0f32, 255.0f32) + bias
         store_low_bytes(b0, b1, true, mut out, at)
         store_low_bytes(b2, b3, true, mut out, at + 16)
     } else {
@@ -717,9 +717,9 @@ priv fn unpremultiply_row_mode(line: [f32], n: u64, opaque: bool, mut out: [u8],
         let v0 = std.simd.f32x8.load_slice(line, at)
         let v1 = std.simd.f32x8.load_slice(line, at + 8)
         if opaque {
-            let half = std.simd.f32x8.splat(0.5f32)
-            let b0 = floor_biased(std.simd.f32x8.clamp(v0, 0.0f32, 255.0f32) + half)
-            let b1 = floor_biased(std.simd.f32x8.clamp(v1, 0.0f32, 255.0f32) + half)
+            let bias = std.simd.f32x8.splat(BIAS)
+            let b0 = std.simd.f32x8.clamp(v0, 0.0f32, 255.0f32) + bias
+            let b1 = std.simd.f32x8.clamp(v1, 0.0f32, 255.0f32) + bias
             store_low_bytes(b0, b1, true, mut out, o + at)
         } else {
             let a = std.simd.f32x4.clamp(std.simd.f32x4.from_array([v0.lane(3), v0.lane(7), v1.lane(3), v1.lane(7)]), 0.0, 255.0)
