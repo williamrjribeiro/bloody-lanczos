@@ -1,0 +1,136 @@
+namespace blood_lanczos.pngenc
+
+priv fn make_test_image(w: u32, h: u32, alpha: u8) -> Vec<u8> {
+    let px = Vec.with_capacity_u8(w.to_u64() * h.to_u64() * 4)
+    let s: u32 = 0x2468_ace1
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            // Mix flat bands, smooth gradients, and noisy blocks to exercise RLE, LZ77, and stored fallbacks.
+            if y % 17 < 4 {
+                px.push(40u8)
+                px.push(40u8)
+                px.push(40u8)
+                px.push(alpha)
+            } else if x % 31 < 10 {
+                px.push(((x * 7 + y * 3) & 255).to_u8())
+                px.push(((x * 5 + y * 11) & 255).to_u8())
+                px.push(((x * 13 + y * 2) & 255).to_u8())
+                px.push(alpha)
+            } else {
+                s = s ^ (s << 13)
+                s = s ^ (s >> 17)
+                s = s ^ (s << 5)
+                px.push((s & 255).to_u8())
+                px.push(((s >> 8) & 255).to_u8())
+                px.push(((s >> 16) & 255).to_u8())
+                px.push(if alpha == 255 { 255u8 } else { ((s >> 24) & 255).to_u8() })
+            }
+        }
+    }
+    px
+}
+
+test "adler32_combine matches single-pass adler32 across split points" {
+    let data = make_test_image(200, 100, 200)
+    let full = std.compress.deflate.adler32(data)
+    let splits: [u64; 6] = [0, 1, 17, 4096, 65_521, data.len() - 1]
+    for sp in splits {
+        let a1 = std.compress.deflate.adler32(data.view_of()[0..sp])
+        let a2 = std.compress.deflate.adler32(data.view_of()[sp..])
+        assert adler32_combine(a1, a2, data.len() - sp) == full
+    }
+}
+
+test "deflate_stripe round-trips single and sync-flushed multi-stripe streams" {
+    let data = make_test_image(96, 80, 255)
+    // Single stripe
+    let z1 = deflate_stripe(data, true, .Balanced)
+    let back1 = std.compress.deflate.inflate_raw(z1, data.len())?
+    assert back1 == data
+    // Three sync-flushed stripes concatenated
+    let s1 = data.len() / 3
+    let s2 = (data.len() * 2) / 3
+    let combined = Vec.new<u8>()
+    combined.push_bytes(deflate_stripe(data.view_of()[0..s1], false, .Balanced))
+    combined.push_bytes(deflate_stripe(data.view_of()[s1..s2], false, .Balanced))
+    combined.push_bytes(deflate_stripe(data.view_of()[s2..], true, .Balanced))
+    let back3 = std.compress.deflate.inflate_raw(combined, data.len())?
+    assert back3 == data
+    // Verify Fast mode also round-trips cleanly and Balanced compresses repetitive data smaller.
+    let zf = deflate_stripe(data, true, .Fast)
+    let backf = std.compress.deflate.inflate_raw(zf, data.len())?
+    assert backf == data
+    let rep = Vec.with_capacity_u8(65_536)
+    for row in 0..128u64 {
+        for col in 0..512u64 {
+            let v: u8 = if (col / 8) % 3 == 0 { ((row / 4) & 255).to_u8() } else { ((col * 5 + (row / 8) * 11) & 255).to_u8() }
+            rep.push(v)
+        }
+    }
+    let zb_rep = deflate_stripe(rep, true, .Balanced)
+    let zf_rep = deflate_stripe(rep, true, .Fast)
+    assert std.compress.deflate.inflate_raw(zb_rep, rep.len())? == rep
+    assert std.compress.deflate.inflate_raw(zf_rep, rep.len())? == rep
+    assert zb_rep.len() <= zf_rep.len()
+}
+
+test "encode_rgba_par round-trips RGB and RGBA and matches single-threaded output byte for byte" {
+    let rgb_px = make_test_image(300, 240, 255)
+    let rgba_px = make_test_image(256, 200, 128)
+    let rgb_1t = provide { std.tasks.Tasks.Deterministic } {
+        encode_rgba_par(rgb_px, 300, 240, true, [], .Balanced)?
+    }
+    let rgb_mt = provide { std.tasks.PoolTasks } {
+        encode_rgba_par(rgb_px, 300, 240, true, [], .Balanced)?
+    }
+    assert rgb_1t == rgb_mt
+    let dec_rgb = image.png_decode(rgb_mt, image.Caps.default(), .Libpng)?
+    assert dec_rgb.w == 300 && dec_rgb.h == 240 && dec_rgb.pixels == rgb_px
+
+    let rgba_mt = provide { std.tasks.PoolTasks } {
+        encode_rgba_par(rgba_px, 256, 200, false, [], .Balanced)?
+    }
+    let dec_rgba = image.png_decode(rgba_mt, image.Caps.default(), .Libpng)?
+    assert dec_rgba.w == 256 && dec_rgba.h == 200 && dec_rgba.pixels == rgba_px
+}
+
+test "fused resize_and_encode_par is byte-identical to 2-step resize + encode" {
+    let src = make_test_image(120, 90, 255)
+    let (fused_1t, fused_mt, two_step) = provide { std.tasks.PoolTasks } {
+        let px = blood_lanczos.resample.resize_rgba_par(src, 120, 90, 240, 180, true)
+        let two = encode_rgba_par(px, 240, 180, true, [], .Balanced)?
+        let fm = resize_and_encode_par(src, 120, 90, 240, 180, true, [], .Balanced)?.png
+        (fm.clone(), fm, two)
+    }
+    let f1 = provide { std.tasks.Tasks.Deterministic } {
+        resize_and_encode_par(src, 120, 90, 240, 180, true, [], .Balanced)?.png
+    }
+    assert fused_mt == two_step
+    assert f1 == fused_1t
+}
+
+test "filter_rgb_direct matches scalar PNG filters 0..4 on odd width" {
+    let w: u64 = 73
+    let up = make_test_image(w.to_u32(), 1, 255)
+    let cur = make_test_image(w.to_u32(), 2, 255).slice(w * 4, w * 8)
+    let stride = 1 + w * 3
+    for f in 0..5u8 {
+        let got = Vec.zeroed_u8(stride)
+        filter_rgb_direct(cur, up, f, mut got)
+        assert got[0] == f
+        for x in 0..w {
+            for c in 0..3u64 {
+                let v = cur[x * 4 + c]
+                let a: u8 = if x > 0 { cur[(x - 1) * 4 + c] } else { 0u8 }
+                let b = up[x * 4 + c]
+                let d: u8 = if x > 0 { up[(x - 1) * 4 + c] } else { 0u8 }
+                let pred: u8 = if f == 0u8 { 0u8 }
+                    else if f == 1u8 { a }
+                    else if f == 2u8 { b }
+                    else if f == 3u8 { ((a.to_u32() + b.to_u32()) >> 1).to_u8() }
+                    else { paeth_scalar(a.to_i32(), b.to_i32(), d.to_i32()) }
+                assert got[1 + x * 3 + c] == v.wrapping_sub(pred)
+            }
+        }
+    }
+}

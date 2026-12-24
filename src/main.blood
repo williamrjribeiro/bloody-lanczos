@@ -7,6 +7,9 @@ pub const ERROR_PREFIX: str = "blood_lanczos: error: "
 /// Environment variable that turns on the stage timing line.
 pub const TIMING_VAR: str = "BLOOD_LANCZOS_TIMING"
 
+/// Optional environment variable selecting parallel DEFLATE mode (`fast` or default `balanced`).
+pub const COMPRESS_VAR: str = "BLOOD_LANCZOS_COMPRESS"
+
 /// Nanoseconds spent in each stage.
 @derive(Copy)
 pub struct Timing {
@@ -30,22 +33,29 @@ pub fn Timing.line(t: Timing) -> str {
 }
 
 /// Reads, checks, resizes and writes one image; returns the stage timings.
-pub fn convert(req: cli.Request) -> Timing needs { std.sys.Fs } fails { pngio.Error } {
+pub fn convert(req: cli.Request) -> Timing needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { pngio.Error } {
+    let mode: pngenc.CompressMode = if (std.sys.Env.var(COMPRESS_VAR) ?? "") == "fast" { .Fast } else { .Balanced }
     let bytes = pngio.read(req.input)?
     let info = pngio.scan(bytes)?
     let out_w = cli.scaled(info.w, req.factor)
     let out_h = cli.scaled(info.h, req.factor)
     pngio.check_output(out_w, out_h)?
     let t0 = std.perf.now_ns()
-    let src = pngio.decode(bytes, info)?
+    let decoded = pngdec.decode_fast(bytes, info)?
     let t1 = std.perf.now_ns()
-    let px = resample.resize_rgba(src.pixels, src.w, src.h, out_w.to_u32(), out_h.to_u32())
-    let t2 = std.perf.now_ns()
-    let png = pngio.encode(image.Image { w: out_w.to_u32(), h: out_h.to_u32(), pixels: move px }, info.colour_chunks)?
+    let enc = match move decoded {
+        .RgbStrided { w, h, stride, raw } => {
+            pngenc.resize_rgb_strided_and_encode_par(raw, w, h, stride, out_w.to_u32(), out_h.to_u32(), info.colour_chunks, mode)?
+        },
+        .Rgba { w, h, pixels } => {
+            let known_opaque = (info.color == 0 || info.color == 2) && !info.has_trns
+            pngenc.resize_and_encode_par(pixels, w, h, out_w.to_u32(), out_h.to_u32(), known_opaque, info.colour_chunks, mode)?
+        },
+    }
     let t3 = std.perf.now_ns()
-    pngio.write(req.output, png)?
+    pngio.write(req.output, enc.png)?
     let t4 = std.perf.now_ns()
-    Timing { decode_ns: t1 - t0, resample_ns: t2 - t1, encode_ns: t3 - t2, write_ns: t4 - t3 }
+    Timing { decode_ns: t1 - t0, resample_ns: enc.resample_ns, encode_ns: enc.encode_ns, write_ns: t4 - t3 }
 }
 
 /// The message when the output was written but its path could not be printed.
@@ -59,7 +69,7 @@ priv fn say_error(msg: str) needs { std.sys.Stdio } {
 
 /// The whole program for `args` (without the program name): prints the output path on
 /// success, one error line (plus usage for usage errors) on failure; returns the exit status.
-pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
     let req = match try cli.parse(args) {
         .Ok(r) => r,
         .Err(e) => {
@@ -86,5 +96,7 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env 
 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
-    run(std.os.args())
+    provide { std.tasks.PoolTasks } {
+        run(std.os.args())
+    }
 }

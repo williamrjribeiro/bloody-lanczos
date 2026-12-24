@@ -1,0 +1,462 @@
+/// Direct RGB8 PNG decoder with an 8-row `u8x32` mixed Up/Paeth diagonal wavefront unfilter.
+///
+/// For non-interlaced 8-bit RGB PNGs without `tRNS` (the common case for screenshots, diagrams,
+/// and photos), this decodes straight from the already-CRC-verified IDAT bytes into an in-place
+/// unfiltered strided RGB8 buffer (`stride = 1 + 3 * w`, row `y` pixels at `y * stride + 1`).
+/// That avoids:
+/// 1. Redundant second CRC-32 pass over all IDAT chunks (already verified by `pngio.scan`).
+/// 2. Compaction and RGB8 -> RGBA8 expansion (saving 25% memory and a full-frame pass).
+/// 3. Breaking multi-row SIMD wavefronts when `Up` (2) and `Paeth` (4) rows alternate (~95% of
+///    rows in real screenshots and diagrams).
+namespace blood_lanczos.pngdec
+
+/// Decoded image buffer ready for resampling.
+pub enum Decoded {
+    /// Tightly packed straight-alpha RGBA8 (`w * h * 4` bytes).
+    Rgba { w: u32, h: u32, pixels: Vec<u8> }
+    /// Unfiltered opaque RGB8 kept in place inside the inflated scanline buffer:
+    /// row `y` (`0..h`) occupies `raw[y * stride + 1 .. y * stride + 1 + w * 3]`.
+    RgbStrided { w: u32, h: u32, stride: u64, raw: Vec<u8> }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn paeth_scalar(a: i32, b: i32, c: i32) -> u8 {
+    let pa = b - c
+    let pb = a - c
+    let pc = pa + pb
+    let da = if pa < 0 { 0 - pa } else { pa }
+    let db = if pb < 0 { 0 - pb } else { pb }
+    let dc = if pc < 0 { 0 - pc } else { pc }
+    let bc = if db <= dc { b } else { c }
+    let dm = if db <= dc { db } else { dc }
+    (if da <= dm { a } else { bc }).to_u8()
+}
+
+@overflow(wrap)
+priv fn unfilter_rgb_span(mut raw: [u8], dst: u64, prev: u64, start: u64, end: u64, filter: u8, has_up: bool) {
+    let n = raw.len()
+    if start >= end || end > n || dst > n - end || (has_up && prev > n - end) { return }
+    let i = start
+    if filter == 0u8 { return }
+    if filter == 1u8 {
+        while i < end {
+            let a: u8 = if i >= 3 { raw[dst + i - 3] } else { 0u8 }
+            raw[dst + i] = raw[dst + i] + a
+            i += 1
+        }
+        return
+    }
+    if filter == 2u8 {
+        if !has_up { return }
+        while i < end {
+            raw[dst + i] = raw[dst + i] + raw[prev + i]
+            i += 1
+        }
+        return
+    }
+    if filter == 3u8 {
+        while i < end {
+            let a: u32 = if i >= 3 { raw[dst + i - 3].to_u32() } else { 0u32 }
+            let b: u32 = if has_up { raw[prev + i].to_u32() } else { 0u32 }
+            raw[dst + i] = raw[dst + i] + ((a + b) >> 1u32).to_u8()
+            i += 1
+        }
+        return
+    }
+    // Paeth (filter == 4)
+    while i < end {
+        let a: i32 = if i >= 3 { raw[dst + i - 3].to_i32() } else { 0i32 }
+        let b: i32 = if has_up { raw[prev + i].to_i32() } else { 0i32 }
+        let c: i32 = if has_up && i >= 3 { raw[prev + i - 3].to_i32() } else { 0i32 }
+        raw[dst + i] = raw[dst + i] + paeth_scalar(a, b, c)
+        i += 1
+    }
+}
+
+/// Fast SIMD `Up` (filter 2) unfilter in-place (64 bytes/iter via `u8x32`).
+priv fn unfilter_up_simd(mut raw: [u8], dst: u64, prev: u64, row_bytes: u64) {
+    let n = raw.len()
+    if dst > n || prev > n || row_bytes > n - dst || row_bytes > n - prev { return }
+    let i: u64 = 0
+    if row_bytes >= 64 {
+        let lim = row_bytes - 64
+        let rlim = n - 64
+        let di = dst
+        let pi = prev
+        while i <= lim && di <= rlim && pi <= rlim {
+            let c0 = std.simd.u8x32.load(raw, di)
+            let c1 = std.simd.u8x32.load(raw, di + 32)
+            let a0 = std.simd.u8x32.load(raw, pi)
+            let a1 = std.simd.u8x32.load(raw, pi + 32)
+            std.simd.u8x32.store(std.simd.u8x32.wrapping_add(c0, a0), mut raw, di)
+            std.simd.u8x32.store(std.simd.u8x32.wrapping_add(c1, a1), mut raw, di + 32)
+            i += 64; di += 64; pi += 64
+        }
+    }
+    while i < row_bytes {
+        raw[dst + i] = raw[dst + i].wrapping_add(raw[prev + i])
+        i += 1
+    }
+}
+
+/// Fast SIMD `Sub` (filter 1, `bpp = 3`) prefix sum in-place (16 bytes/iter).
+priv fn unfilter_sub3_simd(mut raw: [u8], dst: u64, row_bytes: u64) {
+    let n = raw.len()
+    if dst > n || row_bytes > n - dst { return }
+    let i: u64 = 0
+    if row_bytes >= 16 && n >= 16 {
+        let lim = row_bytes - 16
+        let rlim = n - 16
+        let zero = std.simd.u8x16.splat(0u8)
+        let carry = std.simd.u8x16.from_array([13, 14, 15, 13, 14, 15, 13, 14, 15, 13, 14, 15, 13, 14, 15, 13])
+        let prev = zero
+        let di = dst
+        while i <= lim && di <= rlim {
+            let r = std.simd.u8x16.load(raw, di)
+            let s1 = std.simd.u8x16.wrapping_add(r, std.simd.u8x16.alignr(zero, r, 13u32))
+            let s2 = std.simd.u8x16.wrapping_add(s1, std.simd.u8x16.alignr(zero, s1, 10u32))
+            let sum = std.simd.u8x16.wrapping_add(s2, std.simd.u8x16.alignr(zero, s2, 4u32))
+            prev = std.simd.u8x16.wrapping_add(sum, std.simd.u8x16.swizzle(prev, carry))
+            std.simd.u8x16.store(prev, mut raw, di)
+            i += 16; di += 16
+        }
+    }
+    if i == 0 { i = 3 }
+    while i < row_bytes {
+        raw[dst + i] = raw[dst + i].wrapping_add(raw[dst + i - 3])
+        i += 1
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn load_rgb_u32(raw: [u8], off: u64) -> u32 {
+    if raw.len() < 3 || off > raw.len() - 3 { return 0u32 }
+    raw[off].to_u32() | (raw[off + 1].to_u32() << 8u32) | (raw[off + 2].to_u32() << 16u32)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pack_u32x4(a: u32, b: u32, c: u32, d: u32) -> simd<u8, 16> {
+    let tmp = [0u8; 16]
+    std.bytes.store_u32_le_slice(mut tmp, 0, a)
+    std.bytes.store_u32_le_slice(mut tmp, 4, b)
+    std.bytes.store_u32_le_slice(mut tmp, 8, c)
+    std.bytes.store_u32_le_slice(mut tmp, 12, d)
+    std.simd.u8x16.load(tmp, 0)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pack_pair16(lo: simd<u8, 16>, hi: simd<u8, 16>) -> simd<u8, 32> {
+    let tmp = [0u8; 32]
+    std.simd.u8x16.store(lo, mut tmp, 0)
+    std.simd.u8x16.store(hi, mut tmp, 16)
+    std.simd.u8x32.load(tmp, 0)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn store_pair12(mut raw: [u8], a: u64, b: u64, v: simd<u8, 32>) {
+    let n = raw.len()
+    if n < 12 || a > n - 12 || b > n - 12 { return }
+    let sh = std.simd.u8x32.from_array([
+        0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 16, 16, 16,
+        0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 16, 16, 16,
+    ])
+    let p = std.simd.u8x32.swizzle(v, sh)
+    let tmp = [0u8; 32]
+    std.simd.u8x32.store(p, mut tmp, 0)
+    std.bytes.store_u64_le_slice(mut raw, a, std.bytes.load_u64_le(tmp, 0))
+    std.bytes.store_u32_le_slice(mut raw, a + 8, std.bytes.load_u32_le(tmp, 8))
+    std.bytes.store_u64_le_slice(mut raw, b, std.bytes.load_u64_le(tmp, 16))
+    std.bytes.store_u32_le_slice(mut raw, b + 8, std.bytes.load_u32_le(tmp, 24))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn transpose_4x4(
+    r0: simd<u8, 32>, r1: simd<u8, 32>, r2: simd<u8, 32>, r3: simd<u8, 32>,
+) -> (simd<u8, 32>, simd<u8, 32>, simd<u8, 32>, simd<u8, 32>) {
+    let lo0 = std.simd.u8x32.from_array([0, 1, 2, 3, 16, 16, 16, 16, 4, 5, 6, 7, 16, 16, 16, 16, 0, 1, 2, 3, 16, 16, 16, 16, 4, 5, 6, 7, 16, 16, 16, 16])
+    let lo1 = std.simd.u8x32.from_array([16, 16, 16, 16, 0, 1, 2, 3, 16, 16, 16, 16, 4, 5, 6, 7, 16, 16, 16, 16, 0, 1, 2, 3, 16, 16, 16, 16, 4, 5, 6, 7])
+    let hi0 = std.simd.u8x32.from_array([8, 9, 10, 11, 16, 16, 16, 16, 12, 13, 14, 15, 16, 16, 16, 16, 8, 9, 10, 11, 16, 16, 16, 16, 12, 13, 14, 15, 16, 16, 16, 16])
+    let hi1 = std.simd.u8x32.from_array([16, 16, 16, 16, 8, 9, 10, 11, 16, 16, 16, 16, 12, 13, 14, 15, 16, 16, 16, 16, 8, 9, 10, 11, 16, 16, 16, 16, 12, 13, 14, 15])
+    let q_lo0 = std.simd.u8x32.from_array([0, 1, 2, 3, 4, 5, 6, 7, 16, 16, 16, 16, 16, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7, 16, 16, 16, 16, 16, 16, 16, 16])
+    let q_lo1 = std.simd.u8x32.from_array([16, 16, 16, 16, 16, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7, 16, 16, 16, 16, 16, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7])
+    let q_hi0 = std.simd.u8x32.from_array([8, 9, 10, 11, 12, 13, 14, 15, 16, 16, 16, 16, 16, 16, 16, 16, 8, 9, 10, 11, 12, 13, 14, 15, 16, 16, 16, 16, 16, 16, 16, 16])
+    let q_hi1 = std.simd.u8x32.from_array([16, 16, 16, 16, 16, 16, 16, 16, 8, 9, 10, 11, 12, 13, 14, 15, 16, 16, 16, 16, 16, 16, 16, 16, 8, 9, 10, 11, 12, 13, 14, 15])
+    let t0 = std.simd.u8x32.swizzle(r0, lo0) | std.simd.u8x32.swizzle(r1, lo1)
+    let t1 = std.simd.u8x32.swizzle(r2, lo0) | std.simd.u8x32.swizzle(r3, lo1)
+    let t2 = std.simd.u8x32.swizzle(r0, hi0) | std.simd.u8x32.swizzle(r1, hi1)
+    let t3 = std.simd.u8x32.swizzle(r2, hi0) | std.simd.u8x32.swizzle(r3, hi1)
+    (
+        std.simd.u8x32.swizzle(t0, q_lo0) | std.simd.u8x32.swizzle(t1, q_lo1),
+        std.simd.u8x32.swizzle(t0, q_hi0) | std.simd.u8x32.swizzle(t1, q_hi1),
+        std.simd.u8x32.swizzle(t2, q_lo0) | std.simd.u8x32.swizzle(t3, q_lo1),
+        std.simd.u8x32.swizzle(t2, q_hi0) | std.simd.u8x32.swizzle(t3, q_hi1),
+    )
+}
+
+/// 8-row `u8x32` diagonal-wavefront in-place unfilter for ANY mix of `Up` (2) and `Paeth` (4)
+/// RGB8 (`bpp == 3`) rows. `up_mask` bit `k` is 1 when row `k` is `Up` and 0 when `Paeth`.
+/// Adapted from Blood's `pkg/image/png/filter.blood` (`wave8_rgb_avg`) and extended with a
+/// per-row `is_up` blend so alternating `Up` and `Paeth` rows (95%+ of diagram/UI scanlines)
+/// stay in a single 8-way AVX2 wavefront instead of falling back to scalar/1-row Paeth.
+pub fn wave8_rgb_up_paeth(
+    mut raw: [u8], r0: u64, prev: u64, stride: u64, row_bytes: u64, up_mask: u8,
+) {
+    let n = raw.len()
+    if row_bytes < 48 || (row_bytes % 3) != 0 || stride < row_bytes { return }
+    if r0 > n || prev > n || row_bytes > n - prev || row_bytes > n - r0 { return }
+    if stride > (n - r0 - row_bytes) / 7 { return }
+    let r1 = r0 + stride; let r2 = r1 + stride; let r3 = r2 + stride
+    let r4 = r3 + stride; let r5 = r4 + stride; let r6 = r5 + stride; let r7 = r6 + stride
+    let f0: u8 = if (up_mask & 1u8) != 0u8 { 2u8 } else { 4u8 }
+    let f1: u8 = if (up_mask & 2u8) != 0u8 { 2u8 } else { 4u8 }
+    let f2: u8 = if (up_mask & 4u8) != 0u8 { 2u8 } else { 4u8 }
+    let f3: u8 = if (up_mask & 8u8) != 0u8 { 2u8 } else { 4u8 }
+    let f4: u8 = if (up_mask & 16u8) != 0u8 { 2u8 } else { 4u8 }
+    let f5: u8 = if (up_mask & 32u8) != 0u8 { 2u8 } else { 4u8 }
+    let f6: u8 = if (up_mask & 64u8) != 0u8 { 2u8 } else { 4u8 }
+    let f7: u8 = if (up_mask & 128u8) != 0u8 { 2u8 } else { 4u8 }
+
+    // Scalar triangle prologue to prime the 8-row anti-diagonal.
+    unfilter_rgb_span(mut raw, r0, prev, 0, 21, f0, true)
+    unfilter_rgb_span(mut raw, r1, r0, 0, 18, f1, true)
+    unfilter_rgb_span(mut raw, r2, r1, 0, 15, f2, true)
+    unfilter_rgb_span(mut raw, r3, r2, 0, 12, f3, true)
+    unfilter_rgb_span(mut raw, r4, r3, 0, 9, f4, true)
+    unfilter_rgb_span(mut raw, r5, r4, 0, 6, f5, true)
+    unfilter_rgb_span(mut raw, r6, r5, 0, 3, f6, true)
+
+    // Lane mask: true on the 4 bytes of row k if row k is Up (filter 2).
+    let mask_arr = [false; 32]
+    for k in 0..8u64 {
+        let is_u = ((up_mask >> k.to_u8()) & 1u8) != 0u8
+        mask_arr[k * 4] = is_u
+        mask_arr[k * 4 + 1] = is_u
+        mask_arr[k * 4 + 2] = is_u
+        mask_arr[k * 4 + 3] = is_u
+    }
+    let is_up = std.simd.boolx32.from_array(mask_arr)
+
+    // `cur` holds the reconstructed anti-diagonal just left of `x = 21`:
+    //   lane 0..6: (r0,18), (r1,15), (r2,12), (r3,9), (r4,6), (r5,3), (r6,0); lane 7: 0 (left of (r7,0)).
+    let cur = pack_pair16(
+        pack_u32x4(load_rgb_u32(raw, r0 + 18), load_rgb_u32(raw, r1 + 15), load_rgb_u32(raw, r2 + 12), load_rgb_u32(raw, r3 + 9)),
+        pack_u32x4(load_rgb_u32(raw, r4 + 6), load_rgb_u32(raw, r5 + 3), load_rgb_u32(raw, r6), 0u32),
+    )
+    // `diag` holds the upper-left diagonal for `x = 21`:
+    //   lane 0: (prev,18); lane 1..6: (r0,15), (r1,12), (r2,9), (r3,6), (r4,3), (r5,0); lane 7: 0 (upper-left of (r7,0)).
+    let diag = pack_pair16(
+        pack_u32x4(load_rgb_u32(raw, prev + 18), load_rgb_u32(raw, r0 + 15), load_rgb_u32(raw, r1 + 12), load_rgb_u32(raw, r2 + 9)),
+        pack_u32x4(load_rgb_u32(raw, r3 + 6), load_rgb_u32(raw, r4 + 3), load_rgb_u32(raw, r5), 0u32),
+    )
+
+    let exp_sh = std.simd.u8x32.from_array([
+        0, 1, 2, 16, 3, 4, 5, 16, 6, 7, 8, 16, 9, 10, 11, 16,
+        0, 1, 2, 16, 3, 4, 5, 16, 6, 7, 8, 16, 9, 10, 11, 16,
+    ])
+    let exp16 = std.simd.u8x16.from_array([0, 1, 2, 16, 3, 4, 5, 16, 6, 7, 8, 16, 9, 10, 11, 16])
+    let x: u64 = 21
+    let lim = row_bytes - 16
+    let rlim = n - 16
+    while x <= lim && prev + x <= rlim && r7 + x - 21 <= rlim && r0 + x <= rlim
+        && r1 + x - 3 <= rlim && r2 + x - 6 <= rlim && r3 + x - 9 <= rlim
+        && r4 + x - 12 <= rlim && r5 + x - 15 <= rlim && r6 + x - 18 <= rlim
+    {
+        let u16 = std.simd.u8x16.swizzle(std.simd.u8x16.load(raw, prev + x), exp16)
+        let up_pair = pack_pair16(u16, u16)
+        let p0 = std.simd.u8x32.swizzle(pack_pair16(std.simd.u8x16.load(raw, r0 + x), std.simd.u8x16.load(raw, r4 + x - 12)), exp_sh)
+        let p1 = std.simd.u8x32.swizzle(pack_pair16(std.simd.u8x16.load(raw, r1 + x - 3), std.simd.u8x16.load(raw, r5 + x - 15)), exp_sh)
+        let p2 = std.simd.u8x32.swizzle(pack_pair16(std.simd.u8x16.load(raw, r2 + x - 6), std.simd.u8x16.load(raw, r6 + x - 18)), exp_sh)
+        let p3 = std.simd.u8x32.swizzle(pack_pair16(std.simd.u8x16.load(raw, r3 + x - 9), std.simd.u8x16.load(raw, r7 + x - 21)), exp_sh)
+        let (d0, d1, d2, d3) = transpose_4x4(p0, p1, p2, p3)
+
+        let up0 = std.simd.u8x32.alignr(std.simd.u8x32.alignr(up_pair, up_pair, 4u32), cur, 28u32)
+        let pr0 = std.simd.u8x32.select(is_up, up0, image.png.paeth32(cur, up0, diag))
+        let o0 = std.simd.u8x32.wrapping_add(pr0, d0)
+
+        let up1 = std.simd.u8x32.alignr(std.simd.u8x32.alignr(up_pair, up_pair, 8u32), o0, 28u32)
+        let pr1 = std.simd.u8x32.select(is_up, up1, image.png.paeth32(o0, up1, up0))
+        let o1 = std.simd.u8x32.wrapping_add(pr1, d1)
+
+        let up2 = std.simd.u8x32.alignr(std.simd.u8x32.alignr(up_pair, up_pair, 12u32), o1, 28u32)
+        let pr2 = std.simd.u8x32.select(is_up, up2, image.png.paeth32(o1, up2, up1))
+        let o2 = std.simd.u8x32.wrapping_add(pr2, d2)
+
+        let up3 = std.simd.u8x32.alignr(up_pair, o2, 28u32)
+        let pr3 = std.simd.u8x32.select(is_up, up3, image.png.paeth32(o2, up3, up2))
+        let o3 = std.simd.u8x32.wrapping_add(pr3, d3)
+
+        diag = up3
+        cur = o3
+
+        let (w0, w1, w2, w3) = transpose_4x4(o0, o1, o2, o3)
+        store_pair12(mut raw, r0 + x, r4 + x - 12, w0)
+        store_pair12(mut raw, r1 + x - 3, r5 + x - 15, w1)
+        store_pair12(mut raw, r2 + x - 6, r6 + x - 18, w2)
+        store_pair12(mut raw, r3 + x - 9, r7 + x - 21, w3)
+        x += 12
+    }
+
+    // Scalar triangle epilogue.
+    unfilter_rgb_span(mut raw, r0, prev, x, row_bytes, f0, true)
+    unfilter_rgb_span(mut raw, r1, r0, x - 3, row_bytes, f1, true)
+    unfilter_rgb_span(mut raw, r2, r1, x - 6, row_bytes, f2, true)
+    unfilter_rgb_span(mut raw, r3, r2, x - 9, row_bytes, f3, true)
+    unfilter_rgb_span(mut raw, r4, r3, x - 12, row_bytes, f4, true)
+    unfilter_rgb_span(mut raw, r5, r4, x - 15, row_bytes, f5, true)
+    unfilter_rgb_span(mut raw, r6, r5, x - 18, row_bytes, f6, true)
+    unfilter_rgb_span(mut raw, r7, r6, x - 21, row_bytes, f7, true)
+}
+
+/// Unfilters all `h` RGB8 rows in `raw` (`h * (1 + 3 * w)` bytes) in-place, keeping each row's
+/// pixels at `y * stride + 1`. Returns false if any filter byte is outside `0..=4`.
+pub fn unfilter_rgb_inplace(mut raw: [u8], w: u64, h: u64) -> bool {
+    let row_bytes = w * 3
+    let stride = row_bytes + 1
+    if raw.len() != h * stride { return false }
+    let y: u64 = 0
+    while y < h {
+        let base = y * stride
+        let f = raw[base]
+        if f > 4u8 { return false }
+        // 8-row mixed Up (2) / Paeth (4) AVX2 diagonal wavefront.
+        if y > 0 && h - y >= 8 && row_bytes >= 48 && (f == 2u8 || f == 4u8) {
+            let up_mask: u8 = 0u8
+            let ok = for k in 0..8u64 {
+                let fk = raw[base + k * stride]
+                if fk == 2u8 {
+                    up_mask |= 1u8 << k.to_u8()
+                } else if fk != 4u8 {
+                    break false
+                }
+            } else { true }
+            if ok {
+                if up_mask == 0xffu8 {
+                    for k in 0..8u64 {
+                        let rb = base + k * stride + 1
+                        unfilter_up_simd(mut raw, rb, rb - stride, row_bytes)
+                    }
+                } else {
+                    wave8_rgb_up_paeth(mut raw, base + 1, base + 1 - stride, stride, row_bytes, up_mask)
+                }
+                y += 8
+                continue
+            }
+        }
+        // 8-row pure Average (3) wavefront from pkg/image.
+        if y > 0 && h - y >= 8 && row_bytes >= 48 && f == 3u8 {
+            let all3 = for k in 1..8u64 {
+                if raw[base + k * stride] != 3u8 { break false }
+            } else { true }
+            if all3 {
+                image.png.wave8_rgb_avg(mut raw, base + 1, base + 1 - stride, stride, row_bytes)
+                y += 8
+                continue
+            }
+        }
+        let dst = base + 1
+        let prev = if y > 0 { dst - stride } else { 0 }
+        if f == 0u8 {
+            // In-place None is a no-op.
+        } else if f == 1u8 {
+            unfilter_sub3_simd(mut raw, dst, row_bytes)
+        } else if f == 2u8 {
+            if y > 0 { unfilter_up_simd(mut raw, dst, prev, row_bytes) }
+        } else {
+            unfilter_rgb_span(mut raw, dst, prev, 0, row_bytes, f, y > 0)
+        }
+        y += 1
+    }
+    true
+}
+
+priv fn be32(data: [u8], at: u64) -> u32 {
+    (data[at].to_u32() << 24) | (data[at + 1].to_u32() << 16) | (data[at + 2].to_u32() << 8) | data[at + 3].to_u32()
+}
+
+/// Decodes a scanned PNG, using the direct strided RGB8 path for non-interlaced 8-bit RGB8
+/// without `tRNS` (skipping redundant CRC re-checks and RGB8->RGBA8 expansion), and falling
+/// back to `pngio.decode` (`image.png_decode`) for all other colour types, depths, and Adam7.
+pub fn decode_fast(data: [u8], s: blood_lanczos.pngio.Scan) -> Decoded fails { blood_lanczos.pngio.Error } {
+    if s.color == 2u8 && s.depth == 8u8 && s.interlace == 0u8 && !s.has_trns {
+        let w = s.w.to_u64()
+        let h = s.h.to_u64()
+        if w * h > image.DEFAULT_MAX_PIXELS {
+            fail blood_lanczos.pngio.Error.InputTooLarge { w: s.w, h: s.h }
+        }
+        let stride = 1 + w * 3
+        let expected = h * stride
+        if expected > 268_435_456 {
+            fail blood_lanczos.pngio.Error.InputTooLarge { w: s.w, h: s.h }
+        }
+        // Gather IDAT payload while validating chunk ordering (CRCs were verified by `pngio.scan`).
+        let first_off: u64 = 0
+        let first_len: u64 = 0
+        let idat_count: u64 = 0
+        let idat_total: u64 = 0
+        let ended_idat = false
+        let at: u64 = 8
+        let ok_direct = true
+        while at < s.end {
+            let len = be32(data, at).to_u64()
+            let t: view [u8] = data[at + 4..at + 8]
+            let body_at = at + 8
+            at += 12 + len
+            if t.eq(b"IDAT") {
+                if ended_idat { fail blood_lanczos.pngio.Error.Corrupt }
+                if idat_count == 0 {
+                    first_off = body_at
+                    first_len = len
+                }
+                idat_count += 1
+                idat_total += len
+                if idat_total > 268_435_456 + 1_048_576 { fail blood_lanczos.pngio.Error.Corrupt }
+            } else if t.eq(b"IEND") {
+                if len != 0 { fail blood_lanczos.pngio.Error.Corrupt }
+                break
+            } else if t.eq(b"IHDR") {
+                // Already validated first.
+            } else {
+                if idat_count > 0 { ended_idat = true }
+                // Any unknown critical chunk falls back to `image.png_decode` for exact error mapping.
+                if (t[0] & 0x20u8) == 0u8 && !t.eq(b"PLTE") {
+                    ok_direct = false
+                    break
+                }
+                if idat_count > 0 && (t.eq(b"PLTE") || t.eq(b"tRNS")) {
+                    fail blood_lanczos.pngio.Error.Corrupt
+                }
+            }
+        }
+        if ok_direct && idat_count > 0 {
+            let spill: Vec<u8> = []
+            if idat_count > 1 {
+                spill.reserve_u8(idat_total)
+                let p: u64 = 8
+                while p < s.end {
+                    let len = be32(data, p).to_u64()
+                    if data[p + 4..p + 8].eq(b"IDAT") {
+                        spill.push_bytes(data[p + 8..p + 8 + len])
+                    }
+                    p += 12 + len
+                }
+            }
+            let zbytes: [u8] = if idat_count == 1 { data[first_off..first_off + first_len] } else { spill.view_of() }
+            let raw = std.compress.deflate.inflate_into_exact(zbytes, expected, blood_lanczos.pngio.MAX_CHUNKS) catch {
+                _ => fail blood_lanczos.pngio.Error.Corrupt,
+            }
+            let rslice = raw.view_of_mut()
+            if !unfilter_rgb_inplace(mut rslice, w, h) {
+                fail blood_lanczos.pngio.Error.Corrupt
+            }
+            return Decoded.RgbStrided { w: s.w, h: s.h, stride, raw: move raw }
+        }
+    }
+    let img = blood_lanczos.pngio.decode(data, s)?
+    Decoded.Rgba { w: img.w, h: img.h, pixels: move img.pixels }
+}

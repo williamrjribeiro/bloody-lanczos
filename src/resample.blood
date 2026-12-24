@@ -5,24 +5,30 @@
 /// passes (clamped to `0..=255`, never rounded), and only the final straight-alpha value is
 /// rounded, once.
 ///
-/// Memory: the source is premultiplied one row at a time into a reused f32 row buffer, and the
-/// horizontally filtered rows go into a ring of `stride` rows (the longest vertical window), each
-/// filtered once, just before the first output row that reads it. So besides the u8 output the
-/// working set is a few rows (`stride * out_w * 4` floats), not a whole f32 intermediate image.
-/// When the vertical pass is not needed (`h == out_h`), each row goes straight to the output.
+/// Memory: source rows are widened/premultiplied into small reusable f32 row buffers (4 rows
+/// batched at a time), and horizontally filtered rows live in a ring of `cap` rows (at least
+/// `vtaps.stride + 3` so 4-row horizontal batches never clobber live vertical taps).
 ///
-/// Speed: the vertical pass keeps 32 floats of accumulators in registers per pass over the
-/// taps, the horizontal pass runs neighbouring output pixels as two independent fma chains, and
-/// unpremultiplying converts four pixels per step without branches. None of this changes the
-/// arithmetic: every output value goes through the same operations in the same order.
-///
-/// Rounding: half up (`trunc(x + 0.5)` on values already clamped to `0..=255`), which for
-/// these non-negative values is round-half-away-from-zero (the `x + 0.5` sum can only differ
-/// from an exact rounding for a value within one f32 ulp below a `.5` boundary).
+/// Speed:
+/// - 4-way unrolled `u8x32` opacity scan (`opaque_fast`) enables an opaque fast path that skips
+///   premultiply multiplication and unpremultiply division while forcing alpha = 255.
+/// - SIMD `u8x16 -> i32x8 -> f32x8` premultiply/widen (4 pixels per step).
+/// - 256-bit `f32x8` paired-tap horizontal pass batched 4 source rows at a time, sharing window
+///   and weight loads across 4 rows with pre-sliced inner loops for bounds-check elimination.
+/// - Fused vertical + unpremultiply pass keeps 8 pixels (4 x `f32x8`) in registers straight from
+///   vertical accumulation to 2-swizzle `u8x16` byte packing (zero intermediate `line` traffic),
+///   with a dedicated 6-tap loop for the common upscale interior windows.
 namespace blood_lanczos.resample
 
 /// Lanczos3 support radius (in source pixels at scale 1).
 const SUPPORT: f64 = 3.0
+
+/// `1.5 * 2^23`: adding it to a float in `[0, 2^22)` leaves the value rounded to the nearest
+/// integer in the low mantissa bits (and the low byte of the bit pattern is that integer).
+const BIAS: f32 = 12_582_912.0
+
+/// Lane mask selecting the alpha lanes (3 and 7) of a two-pixel `f32x8`.
+const ALPHA_LANES: [bool; 8] = [false, false, false, true, false, false, false, true]
 
 /// `sinc(x) = sin(pi x) / (pi x)`, with `sinc(0) = 1`.
 priv fn sinc(x: f64) -> f64 {
@@ -44,11 +50,14 @@ priv fn lanczos3(x: f64) -> f64 {
 
 /// One axis' coefficient table: output index `i` reads source indices
 /// `first[i] .. first[i] + count[i]` with weights `weights[i * stride ..][..count[i]]`
-/// (normalised to sum 1 unless they all were zero).
+/// (normalised to sum 1 unless they all were zero). `pair_weights` packs consecutive tap
+/// pairs `[w0,w0,w0,w0, w1,w1,w1,w1]` (zero-padded when `count[i]` is odd) at `pair_off[i]`.
 priv struct Taps {
     first: Vec<u64>
     count: Vec<u64>
     weights: Vec<f32>
+    pair_weights: Vec<f32>
+    pair_off: Vec<u64>
     stride: u64
 }
 
@@ -65,6 +74,9 @@ priv fn lanczos3_taps(in_size: u64, out_size: u64) -> Taps
     let first = Vec.with_capacity<u64>(out_size)
     let count = Vec.with_capacity<u64>(out_size)
     let weights = Vec.filled(out_size * stride, 0.0f32)
+    let max_pairs = (stride + 1) / 2
+    let pair_weights = Vec.with_capacity<f32>(out_size * max_pairs * 8)
+    let pair_off = Vec.with_capacity<u64>(out_size)
     let raw = Vec.filled(stride, 0.0f64)
     let in_f = in_size.to_f64()
     for i in 0..out_size {
@@ -85,82 +97,356 @@ priv fn lanczos3_taps(in_size: u64, out_size: u64) -> Taps
         for j in 0..n {
             weights[at + j] = (raw[j] * norm).to_f32()
         }
+        let po = pair_weights.len()
+        pair_off.push(po)
+        let j: u64 = 0
+        while j < n {
+            let w0 = weights[at + j]
+            let w1 = if j + 1 < n { weights[at + j + 1] } else { 0.0f32 }
+            pair_weights.push(w0)
+            pair_weights.push(w0)
+            pair_weights.push(w0)
+            pair_weights.push(w0)
+            pair_weights.push(w1)
+            pair_weights.push(w1)
+            pair_weights.push(w1)
+            pair_weights.push(w1)
+            j += 2
+        }
         first.push(lo)
         count.push(n)
     }
-    Taps { first, count, weights, stride }
+    Taps { first, count, weights, pair_weights, pair_off, stride }
 }
 
-/// Premultiplies one source row (`w` pixels starting at byte `at`) into `dst` from float index
-/// `dst_at`, as f32 (`c * a / 255`, unrounded; alpha kept as is).
-priv fn premultiply_row(src: [u8], at: u64, w: u64, mut dst: [f32], dst_at: u64) {
-    let k: f32 = 1.0 / 255.0
-    for x in 0..w {
-        let p = at + x * 4
-        let a = src[p + 3].to_f32()
-        let s = a * k
-        let o = dst_at + x * 4
-        dst[o] = src[p].to_f32() * s
-        dst[o + 1] = src[p + 1].to_f32() * s
-        dst[o + 2] = src[p + 2].to_f32() * s
-        dst[o + 3] = a
+/// True iff every fourth byte (alpha) in `pixels` equals 255.
+/// 4-way unrolled `u8x32` AND-accumulators (128 B/iter), one `bitmask` per 4 KiB block.
+pub fn opaque_fast(pixels: [u8]) -> bool {
+    let n = pixels.len()
+    let nblk = n / 4096
+    for b in 0..nblk {
+        let sub = pixels[b * 4096..b * 4096 + 4096]
+        let a0 = std.simd.u8x32.splat(255u8)
+        let a1 = a0
+        let a2 = a0
+        let a3 = a0
+        for g in 0..32u64 {
+            let i = g * 128
+            a0 = a0 & std.simd.u8x32.load(sub, i)
+            a1 = a1 & std.simd.u8x32.load(sub, i + 32)
+            a2 = a2 & std.simd.u8x32.load(sub, i + 64)
+            a3 = a3 & std.simd.u8x32.load(sub, i + 96)
+        }
+        if (((a0 & a1) & (a2 & a3)) == 255u8).bitmask() & 0x8888_8888u32 != 0x8888_8888u32 {
+            return false
+        }
+    }
+    let at = nblk * 4096
+    while at + 32 <= n {
+        if (std.simd.u8x32.load(pixels, at) == 255u8).bitmask() & 0x8888_8888u32 != 0x8888_8888u32 {
+            return false
+        }
+        at += 32
+    }
+    while at + 4 <= n {
+        if pixels[at + 3] != 255 {
+            return false
+        }
+        at += 4
+    }
+    true
+}
+
+@inline(always)
+priv fn widen16_lo(v: simd<u8, 16>) -> simd<f32, 8> {
+    let a = v.to_array()
+    std.simd.i32x8.to_f32(std.simd.i32x8.from_array([
+        a[0].to_i32(), a[1].to_i32(), a[2].to_i32(), a[3].to_i32(),
+        a[4].to_i32(), a[5].to_i32(), a[6].to_i32(), a[7].to_i32(),
+    ]))
+}
+
+@inline(always)
+priv fn widen16_hi(v: simd<u8, 16>) -> simd<f32, 8> {
+    let a = v.to_array()
+    std.simd.i32x8.to_f32(std.simd.i32x8.from_array([
+        a[8].to_i32(), a[9].to_i32(), a[10].to_i32(), a[11].to_i32(),
+        a[12].to_i32(), a[13].to_i32(), a[14].to_i32(), a[15].to_i32(),
+    ]))
+}
+
+/// Widens one opaque RGB8 source row (`w` pixels = `3 * w` bytes starting at `src[at ..]`)
+/// directly into `dst[dst_at ..]` as f32 RGBA (alpha lane = 255.0), writing 4 zero padding
+/// floats at `dst_at + w * 4` when space allows. Avoids RGB8 -> RGBA8 expansion during decode.
+priv fn widen_rgb_row_simd(src: [u8], at: u64, w: u64, mut dst: [f32], dst_at: u64) {
+    let sbytes = w * 3
+    let dfloats = w * 4
+    if at > src.len() || sbytes > src.len() - at || dst_at > dst.len() || dfloats > dst.len() - dst_at {
+        return
+    }
+    let sh = std.simd.u8x16.from_array([0, 1, 2, 16, 3, 4, 5, 16, 6, 7, 8, 16, 9, 10, 11, 16])
+    let alpha_ff = std.simd.u8x16.from_array([0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255])
+    let x: u64 = 0
+    if src.len() >= 16 && at <= src.len() - 16 {
+        let max_s = src.len() - 16
+        while x + 4 <= w && at + x * 3 <= max_s {
+            let v = std.simd.u8x16.swizzle(std.simd.u8x16.load(src, at + x * 3), sh) | alpha_ff
+            let dp = dst_at + x * 4
+            std.simd.f32x8.store_slice(widen16_lo(v), mut dst, dp)
+            std.simd.f32x8.store_slice(widen16_hi(v), mut dst, dp + 8)
+            x += 4
+        }
+    }
+    while x < w {
+        let sp = at + x * 3
+        let dp = dst_at + x * 4
+        dst[dp] = src[sp].to_f32()
+        dst[dp + 1] = src[sp + 1].to_f32()
+        dst[dp + 2] = src[sp + 2].to_f32()
+        dst[dp + 3] = 255.0f32
+        x += 1
+    }
+    if dst_at + dfloats + 4 <= dst.len() {
+        std.simd.f32x4.store_slice(std.simd.f32x4.splat(0.0f32), mut dst, dst_at + dfloats)
     }
 }
 
-/// Horizontal pass over one premultiplied row: writes `taps.first.len()` pixels into `dst`
-/// starting at float index `at`, each clamped to `0..=255`.
-///
-/// Neighbouring output pixels with the same tap count are filtered together, as two independent
-/// fma chains (each pixel's sum still runs in tap order), which hides the fma latency.
-priv fn filter_row(row: [f32], taps: Taps, mut dst: [f32], at: u64) {
+/// Premultiplies one source row (`w` pixels starting at byte `at`) into `dst` from float index
+/// `dst_at`, as f32 (`c * a / 255`, unrounded; alpha kept as is). Writes 4 zero padding floats
+/// at `dst_at + w * 4` when space allows (for paired-tap horizontal reads).
+priv fn premultiply_row_simd(src: [u8], at: u64, w: u64, opaque: bool, mut dst: [f32], dst_at: u64) {
+    let bytes = w * 4
+    if at > src.len() || bytes > src.len() - at || dst_at > dst.len() || bytes > dst.len() - dst_at {
+        return
+    }
+    let s = src[at..at + bytes]
+    let g4 = w / 4
+    let n16 = g4 * 16
+    if g4 > 0 {
+        let s16 = s[0..n16]
+        if opaque {
+            for g in 0..g4 {
+                let i = g * 16
+                let raw = std.simd.u8x16.load(s16, i)
+                std.simd.f32x8.store_slice(widen16_lo(raw), mut dst, dst_at + i)
+                std.simd.f32x8.store_slice(widen16_hi(raw), mut dst, dst_at + i + 8)
+            }
+        } else {
+            let kv = std.simd.f32x8.splat(1.0f32 / 255.0f32)
+            let amask = std.simd.boolx8.from_array(ALPHA_LANES)
+            for g in 0..g4 {
+                let i = g * 16
+                let raw = std.simd.u8x16.load(s16, i)
+                let f0 = widen16_lo(raw)
+                let a0 = f0.lane(3)
+                let a1 = f0.lane(7)
+                let sc0 = std.simd.f32x8.from_array([a0, a0, a0, a0, a1, a1, a1, a1]) * kv
+                std.simd.f32x8.store_slice(std.simd.f32x8.select(amask, f0, f0 * sc0), mut dst, dst_at + i)
+                let f1 = widen16_hi(raw)
+                let a2 = f1.lane(3)
+                let a3 = f1.lane(7)
+                let sc1 = std.simd.f32x8.from_array([a2, a2, a2, a2, a3, a3, a3, a3]) * kv
+                std.simd.f32x8.store_slice(std.simd.f32x8.select(amask, f1, f1 * sc1), mut dst, dst_at + i + 8)
+            }
+        }
+    }
+    let k: f32 = 1.0 / 255.0
+    for x in g4 * 4..w {
+        let p = x * 4
+        let dp = dst_at + p
+        let a = s[p + 3].to_f32()
+        if opaque {
+            dst[dp] = s[p].to_f32()
+            dst[dp + 1] = s[p + 1].to_f32()
+            dst[dp + 2] = s[p + 2].to_f32()
+            dst[dp + 3] = a
+        } else {
+            let sc = a * k
+            dst[dp] = s[p].to_f32() * sc
+            dst[dp + 1] = s[p + 1].to_f32() * sc
+            dst[dp + 2] = s[p + 2].to_f32() * sc
+            dst[dp + 3] = a
+        }
+    }
+    if dst_at + bytes + 4 <= dst.len() {
+        std.simd.f32x4.store_slice(std.simd.f32x4.splat(0.0f32), mut dst, dst_at + bytes)
+    }
+}
+
+/// Folds an `f32x8` holding `[even_r, even_g, even_b, even_a, odd_r, odd_g, odd_b, odd_a]`
+/// into one clamped `f32x4` pixel.
+@inline(always)
+priv fn fold_clamp_f32x8(v: simd<f32, 8>) -> simd<f32, 4> {
+    let a = v.to_array()
+    let lo = std.simd.f32x4.from_array([a[0], a[1], a[2], a[3]])
+    let hi = std.simd.f32x4.from_array([a[4], a[5], a[6], a[7]])
+    std.simd.f32x4.clamp(lo + hi, 0.0f32, 255.0f32)
+}
+
+/// Horizontal pass over one premultiplied padded row (`row.len() >= iw * 4 + 4`).
+priv fn filter_1row_f32x8(row: [f32], taps: Taps, mut dst: [f32], at: u64) {
     let first: [u64] = taps.first
     let count: [u64] = taps.count
-    let weights: [f32] = taps.weights
-    let stride = taps.stride
+    let pw: [f32] = taps.pair_weights
+    let po: [u64] = taps.pair_off
     let n = first.len()
-    let x: u64 = 0
-    while x < n {
+    if n == 0 || at > dst.len() || n * 4 > dst.len() - at { return }
+    let rlen = row.len()
+    let pwlen = pw.len()
+    let z = std.simd.f32x8.splat(0.0f32)
+    for x in 0..n {
         let c = count[x]
-        if x + 1 < n && count[x + 1] == c {
-            let b0 = first[x] * 4
-            let b1 = first[x + 1] * 4
-            let k0 = x * stride
-            let k1 = k0 + stride
-            let acc0 = std.simd.f32x4.splat(0.0)
-            let acc1 = std.simd.f32x4.splat(0.0)
-            for j in 0..c {
-                let p0 = std.simd.f32x4.load_slice(row, b0 + j * 4)
-                let p1 = std.simd.f32x4.load_slice(row, b1 + j * 4)
-                acc0 = std.simd.f32x4.fma(std.simd.f32x4.splat(weights[k0 + j]), p0, acc0)
-                acc1 = std.simd.f32x4.fma(std.simd.f32x4.splat(weights[k1 + j]), p1, acc1)
+        let b = first[x] * 4
+        let np = (c + 1) >> 1
+        let flen = np * 8
+        let p_off = po[x]
+        if np > 0 && b <= rlen && flen <= rlen - b && p_off <= pwlen && flen <= pwlen - p_off {
+            let sr = row[b..b + flen]
+            let sw = pw[p_off..p_off + flen]
+            let acc = z
+            for p in 0..np {
+                let off = p * 8
+                acc = std.simd.f32x8.fma(std.simd.f32x8.load_slice(sw, off), std.simd.f32x8.load_slice(sr, off), acc)
             }
-            std.simd.f32x4.store_slice(std.simd.f32x4.clamp(acc0, 0.0, 255.0), mut dst, at + x * 4)
-            std.simd.f32x4.store_slice(std.simd.f32x4.clamp(acc1, 0.0, 255.0), mut dst, at + x * 4 + 4)
-            x += 2
+            std.simd.f32x4.store_slice(fold_clamp_f32x8(acc), mut dst, at + x * 4)
         } else {
-            let base = first[x] * 4
-            let k = x * stride
-            let acc = std.simd.f32x4.splat(0.0)
+            let k = x * taps.stride
+            let acc4 = std.simd.f32x4.splat(0.0f32)
             for j in 0..c {
-                let px = std.simd.f32x4.load_slice(row, base + j * 4)
-                acc = std.simd.f32x4.fma(std.simd.f32x4.splat(weights[k + j]), px, acc)
+                acc4 = std.simd.f32x4.fma(std.simd.f32x4.splat(taps.weights[k + j]), std.simd.f32x4.load_slice(row, b + j * 4), acc4)
             }
-            std.simd.f32x4.store_slice(std.simd.f32x4.clamp(acc, 0.0, 255.0), mut dst, at + x * 4)
-            x += 1
+            std.simd.f32x4.store_slice(std.simd.f32x4.clamp(acc4, 0.0f32, 255.0f32), mut dst, at + x * 4)
         }
     }
 }
 
-/// `1.5 * 2^23`: adding it to a float in `[0, 2^22)` leaves the value rounded to the nearest
-/// integer in the low mantissa bits (and the low byte of the bit pattern is that integer).
-const BIAS: f32 = 12_582_912.0
-
-/// Lane mask selecting the alpha lanes (3 and 7) of a two-pixel `f32x8`.
-const ALPHA_LANES: [bool; 8] = [false, false, false, true, false, false, false, true]
+/// 4-row batched horizontal pass sharing window and paired-weight loads across 4 padded source rows.
+priv fn filter_4rows_f32x8(
+    r0: [f32], r1: [f32], r2: [f32], r3: [f32],
+    taps: Taps, mut dst: [f32], o0: u64, o1: u64, o2: u64, o3: u64,
+) {
+    let first: [u64] = taps.first
+    let count: [u64] = taps.count
+    let pw: [f32] = taps.pair_weights
+    let po: [u64] = taps.pair_off
+    let n = first.len()
+    let need = n * 4
+    let dlen = dst.len()
+    if n == 0 || need > dlen { return }
+    let dlim = dlen - need
+    if o0 > dlim || o1 > dlim || o2 > dlim || o3 > dlim { return }
+    let rlen = std.num.min<u64>(std.num.min<u64>(r0.len(), r1.len()), std.num.min<u64>(r2.len(), r3.len()))
+    let pwlen = pw.len()
+    let z = std.simd.f32x8.splat(0.0f32)
+    for x in 0..n {
+        let c = count[x]
+        let b = first[x] * 4
+        let np = (c + 1) >> 1
+        let flen = np * 8
+        let p_off = po[x]
+        let ox = x * 4
+        if np == 4 && b <= rlen && 32 <= rlen - b && p_off <= pwlen && 32 <= pwlen - p_off {
+            let sr0 = r0[b..b + 32]
+            let sr1 = r1[b..b + 32]
+            let sr2 = r2[b..b + 32]
+            let sr3 = r3[b..b + 32]
+            let sw = pw[p_off..p_off + 32]
+            let w0 = std.simd.f32x8.load_slice(sw, 0)
+            let s0 = w0 * std.simd.f32x8.load_slice(sr0, 0)
+            let s1 = w0 * std.simd.f32x8.load_slice(sr1, 0)
+            let s2 = w0 * std.simd.f32x8.load_slice(sr2, 0)
+            let s3 = w0 * std.simd.f32x8.load_slice(sr3, 0)
+            let w1 = std.simd.f32x8.load_slice(sw, 8)
+            s0 = std.simd.f32x8.fma(w1, std.simd.f32x8.load_slice(sr0, 8), s0)
+            s1 = std.simd.f32x8.fma(w1, std.simd.f32x8.load_slice(sr1, 8), s1)
+            s2 = std.simd.f32x8.fma(w1, std.simd.f32x8.load_slice(sr2, 8), s2)
+            s3 = std.simd.f32x8.fma(w1, std.simd.f32x8.load_slice(sr3, 8), s3)
+            let w2 = std.simd.f32x8.load_slice(sw, 16)
+            s0 = std.simd.f32x8.fma(w2, std.simd.f32x8.load_slice(sr0, 16), s0)
+            s1 = std.simd.f32x8.fma(w2, std.simd.f32x8.load_slice(sr1, 16), s1)
+            s2 = std.simd.f32x8.fma(w2, std.simd.f32x8.load_slice(sr2, 16), s2)
+            s3 = std.simd.f32x8.fma(w2, std.simd.f32x8.load_slice(sr3, 16), s3)
+            let w3 = std.simd.f32x8.load_slice(sw, 24)
+            s0 = std.simd.f32x8.fma(w3, std.simd.f32x8.load_slice(sr0, 24), s0)
+            s1 = std.simd.f32x8.fma(w3, std.simd.f32x8.load_slice(sr1, 24), s1)
+            s2 = std.simd.f32x8.fma(w3, std.simd.f32x8.load_slice(sr2, 24), s2)
+            s3 = std.simd.f32x8.fma(w3, std.simd.f32x8.load_slice(sr3, 24), s3)
+            std.simd.f32x4.store_slice(fold_clamp_f32x8(s0), mut dst, o0 + ox)
+            std.simd.f32x4.store_slice(fold_clamp_f32x8(s1), mut dst, o1 + ox)
+            std.simd.f32x4.store_slice(fold_clamp_f32x8(s2), mut dst, o2 + ox)
+            std.simd.f32x4.store_slice(fold_clamp_f32x8(s3), mut dst, o3 + ox)
+        } else if np == 3 && b <= rlen && 24 <= rlen - b && p_off <= pwlen && 24 <= pwlen - p_off {
+            let sr0 = r0[b..b + 24]
+            let sr1 = r1[b..b + 24]
+            let sr2 = r2[b..b + 24]
+            let sr3 = r3[b..b + 24]
+            let sw = pw[p_off..p_off + 24]
+            let w0 = std.simd.f32x8.load_slice(sw, 0)
+            let s0 = w0 * std.simd.f32x8.load_slice(sr0, 0)
+            let s1 = w0 * std.simd.f32x8.load_slice(sr1, 0)
+            let s2 = w0 * std.simd.f32x8.load_slice(sr2, 0)
+            let s3 = w0 * std.simd.f32x8.load_slice(sr3, 0)
+            let w1 = std.simd.f32x8.load_slice(sw, 8)
+            s0 = std.simd.f32x8.fma(w1, std.simd.f32x8.load_slice(sr0, 8), s0)
+            s1 = std.simd.f32x8.fma(w1, std.simd.f32x8.load_slice(sr1, 8), s1)
+            s2 = std.simd.f32x8.fma(w1, std.simd.f32x8.load_slice(sr2, 8), s2)
+            s3 = std.simd.f32x8.fma(w1, std.simd.f32x8.load_slice(sr3, 8), s3)
+            let w2 = std.simd.f32x8.load_slice(sw, 16)
+            s0 = std.simd.f32x8.fma(w2, std.simd.f32x8.load_slice(sr0, 16), s0)
+            s1 = std.simd.f32x8.fma(w2, std.simd.f32x8.load_slice(sr1, 16), s1)
+            s2 = std.simd.f32x8.fma(w2, std.simd.f32x8.load_slice(sr2, 16), s2)
+            s3 = std.simd.f32x8.fma(w2, std.simd.f32x8.load_slice(sr3, 16), s3)
+            std.simd.f32x4.store_slice(fold_clamp_f32x8(s0), mut dst, o0 + ox)
+            std.simd.f32x4.store_slice(fold_clamp_f32x8(s1), mut dst, o1 + ox)
+            std.simd.f32x4.store_slice(fold_clamp_f32x8(s2), mut dst, o2 + ox)
+            std.simd.f32x4.store_slice(fold_clamp_f32x8(s3), mut dst, o3 + ox)
+        } else if np > 0 && b <= rlen && flen <= rlen - b && p_off <= pwlen && flen <= pwlen - p_off {
+            let sr0 = r0[b..b + flen]
+            let sr1 = r1[b..b + flen]
+            let sr2 = r2[b..b + flen]
+            let sr3 = r3[b..b + flen]
+            let sw = pw[p_off..p_off + flen]
+            let s0 = z
+            let s1 = z
+            let s2 = z
+            let s3 = z
+            for p in 0..np {
+                let off = p * 8
+                let w = std.simd.f32x8.load_slice(sw, off)
+                s0 = std.simd.f32x8.fma(w, std.simd.f32x8.load_slice(sr0, off), s0)
+                s1 = std.simd.f32x8.fma(w, std.simd.f32x8.load_slice(sr1, off), s1)
+                s2 = std.simd.f32x8.fma(w, std.simd.f32x8.load_slice(sr2, off), s2)
+                s3 = std.simd.f32x8.fma(w, std.simd.f32x8.load_slice(sr3, off), s3)
+            }
+            std.simd.f32x4.store_slice(fold_clamp_f32x8(s0), mut dst, o0 + ox)
+            std.simd.f32x4.store_slice(fold_clamp_f32x8(s1), mut dst, o1 + ox)
+            std.simd.f32x4.store_slice(fold_clamp_f32x8(s2), mut dst, o2 + ox)
+            std.simd.f32x4.store_slice(fold_clamp_f32x8(s3), mut dst, o3 + ox)
+        } else {
+            let k = x * taps.stride
+            let a0 = std.simd.f32x4.splat(0.0f32)
+            let a1 = a0
+            let a2 = a0
+            let a3 = a0
+            for j in 0..c {
+                let w = std.simd.f32x4.splat(taps.weights[k + j])
+                let p = b + j * 4
+                a0 = std.simd.f32x4.fma(w, std.simd.f32x4.load_slice(r0, p), a0)
+                a1 = std.simd.f32x4.fma(w, std.simd.f32x4.load_slice(r1, p), a1)
+                a2 = std.simd.f32x4.fma(w, std.simd.f32x4.load_slice(r2, p), a2)
+                a3 = std.simd.f32x4.fma(w, std.simd.f32x4.load_slice(r3, p), a3)
+            }
+            std.simd.f32x4.store_slice(std.simd.f32x4.clamp(a0, 0.0f32, 255.0f32), mut dst, o0 + ox)
+            std.simd.f32x4.store_slice(std.simd.f32x4.clamp(a1, 0.0f32, 255.0f32), mut dst, o1 + ox)
+            std.simd.f32x4.store_slice(std.simd.f32x4.clamp(a2, 0.0f32, 255.0f32), mut dst, o2 + ox)
+            std.simd.f32x4.store_slice(std.simd.f32x4.clamp(a3, 0.0f32, 255.0f32), mut dst, o3 + ox)
+        }
+    }
+}
 
 /// `floor(t) + BIAS` for every lane of `t` in `[0, 2^22)`, exactly: `t + BIAS` rounds to the
 /// nearest integer (ties to even), and one is taken back where that rounded up.
-@inline
+@inline(always)
 priv fn floor_biased(t: simd<f32, 8>) -> simd<f32, 8> {
     let bias = std.simd.f32x8.splat(BIAS)
     let y = t + bias
@@ -168,10 +454,39 @@ priv fn floor_biased(t: simd<f32, 8>) -> simd<f32, 8> {
     y - std.simd.f32x8.select(up, std.simd.f32x8.splat(1.0), std.simd.f32x8.splat(0.0))
 }
 
+/// Zero-cost bitcast `f32x8 -> i32x8` (LLVM SROA removes the 32-byte stack buffer).
+@inline(always)
+priv fn f32x8_bits(v: simd<f32, 8>) -> simd<i32, 8> {
+    let buf = [0u8; 32]
+    std.simd.f32x8.store(v, mut buf, 0)
+    std.simd.i32x8.load(buf, 0)
+}
+
+/// Packs the low bytes of 16 biased-integer `f32` lanes (`lo` and `hi`) into 16 contiguous
+/// bytes using two `u8x16.swizzle` + one `|` (halving shuffle instructions vs 4 swizzles).
+@inline(always)
+@overflow(wrap)
+priv fn store_low_bytes(lo: simd<f32, 8>, hi: simd<f32, 8>, force_alpha: bool, mut out: [u8], at: u64) {
+    let m255 = std.simd.i32x8.splat(255i32)
+    let ab = (f32x8_bits(lo) & m255) | ((f32x8_bits(hi) & m255) << std.simd.i32x8.splat(8i32))
+    let buf = [0u8; 32]
+    std.simd.i32x8.store(ab, mut buf, 0)
+    let m0 = std.simd.u8x16.from_array([0, 4, 8, 12, 16, 16, 16, 16, 1, 5, 9, 13, 16, 16, 16, 16])
+    let m1 = std.simd.u8x16.from_array([16, 16, 16, 16, 0, 4, 8, 12, 16, 16, 16, 16, 1, 5, 9, 13])
+    let packed = std.simd.u8x16.swizzle(std.simd.u8x16.load(buf, 0), m0)
+        | std.simd.u8x16.swizzle(std.simd.u8x16.load(buf, 16), m1)
+    let res = if force_alpha {
+        packed | std.simd.u8x16.from_array([0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255])
+    } else {
+        packed
+    }
+    std.simd.u8x16.store(res, mut out, at)
+}
+
 /// Two premultiplied pixels (`v`) to straight form, with per-pixel alpha `a` (clamped) and
 /// colour scale `s` (`255 / a`, or 0 when `a < 0.5`): returns `floor(clamp(..) + 0.5) + BIAS`
 /// per lane, the alpha lanes carrying `a` itself.
-@inline
+@inline(always)
 priv fn unpremultiply_pair(v: simd<f32, 8>, a0: f32, a1: f32, s0: f32, s1: f32) -> simd<f32, 8> {
     let sv = std.simd.f32x8.from_array([s0, s0, s0, s0, s1, s1, s1, s1])
     let av = std.simd.f32x8.from_array([a0, a0, a0, a0, a1, a1, a1, a1])
@@ -179,50 +494,90 @@ priv fn unpremultiply_pair(v: simd<f32, 8>, a0: f32, a1: f32, s0: f32, s1: f32) 
     floor_biased(std.simd.f32x8.clamp(m, 0.0, 255.0) + std.simd.f32x8.splat(0.5))
 }
 
-/// Writes the low bytes of the 16 lanes of `lo` and `hi` (biased integers, see
-/// `floor_biased`) as 16 contiguous bytes at `out[at ..]`.
-@inline
-priv fn store_low_bytes(lo: simd<f32, 8>, hi: simd<f32, 8>, mut out: [u8], at: u64) {
-    let buf = [0u8; 64]
-    std.simd.f32x8.store(lo, mut buf, 0)
-    std.simd.f32x8.store(hi, mut buf, 32)
-    let z: u8 = 16
-    let p0 = std.simd.u8x16.from_array([0, 4, 8, 12, z, z, z, z, z, z, z, z, z, z, z, z])
-    let p1 = std.simd.u8x16.from_array([z, z, z, z, 0, 4, 8, 12, z, z, z, z, z, z, z, z])
-    let p2 = std.simd.u8x16.from_array([z, z, z, z, z, z, z, z, 0, 4, 8, 12, z, z, z, z])
-    let p3 = std.simd.u8x16.from_array([z, z, z, z, z, z, z, z, z, z, z, z, 0, 4, 8, 12])
-    let packed = std.simd.u8x16.swizzle(std.simd.u8x16.load(buf, 0), p0)
-        | std.simd.u8x16.swizzle(std.simd.u8x16.load(buf, 16), p1)
-        | std.simd.u8x16.swizzle(std.simd.u8x16.load(buf, 32), p2)
-        | std.simd.u8x16.swizzle(std.simd.u8x16.load(buf, 48), p3)
-    std.simd.u8x16.store(packed, mut out, at)
+/// Emits 8 pixels (`v0, v1, v2, v3` in registers) directly to `out[at .. at + 32]`.
+/// When `opaque` is true, skips alpha division and forces alpha = 255.
+/// When `opaque` is false, shares one 8-lane `f32x8` division across all 8 pixels.
+@inline(always)
+priv fn emit_8px_f32(
+    v0: simd<f32, 8>, v1: simd<f32, 8>, v2: simd<f32, 8>, v3: simd<f32, 8>,
+    opaque: bool, mut out: [u8], at: u64,
+) {
+    if opaque {
+        let half = std.simd.f32x8.splat(0.5f32)
+        let b0 = floor_biased(std.simd.f32x8.clamp(v0, 0.0f32, 255.0f32) + half)
+        let b1 = floor_biased(std.simd.f32x8.clamp(v1, 0.0f32, 255.0f32) + half)
+        let b2 = floor_biased(std.simd.f32x8.clamp(v2, 0.0f32, 255.0f32) + half)
+        let b3 = floor_biased(std.simd.f32x8.clamp(v3, 0.0f32, 255.0f32) + half)
+        store_low_bytes(b0, b1, true, mut out, at)
+        store_low_bytes(b2, b3, true, mut out, at + 16)
+    } else {
+        let a8 = std.simd.f32x8.clamp(std.simd.f32x8.from_array([
+            v0.lane(3), v0.lane(7), v1.lane(3), v1.lane(7),
+            v2.lane(3), v2.lane(7), v3.lane(3), v3.lane(7),
+        ]), 0.0f32, 255.0f32)
+        let keep = a8 >= std.simd.f32x8.splat(0.5f32)
+        let s8 = std.simd.f32x8.select(keep, std.simd.f32x8.splat(255.0f32) / a8, std.simd.f32x8.splat(0.0f32))
+        let aa = a8.to_array()
+        let sa = s8.to_array()
+        let b0 = unpremultiply_pair(v0, aa[0], aa[1], sa[0], sa[1])
+        let b1 = unpremultiply_pair(v1, aa[2], aa[3], sa[2], sa[3])
+        let b2 = unpremultiply_pair(v2, aa[4], aa[5], sa[4], sa[5])
+        let b3 = unpremultiply_pair(v3, aa[6], aa[7], sa[6], sa[7])
+        store_low_bytes(b0, b1, false, mut out, at)
+        store_low_bytes(b2, b3, false, mut out, at + 16)
+    }
 }
 
 /// Converts `n` premultiplied f32 pixels (`line[0 .. n * 4]`) to straight RGBA8 at
-/// `out[o ..]`. Alpha is clamped to `0..=255`; a pixel whose alpha rounds to 0 becomes
-/// `(0, 0, 0, 0)`; otherwise colour is `clamp(round(c * 255 / alpha), 0, 255)` using the
-/// unrounded alpha (so a colour shared by every contributing pixel survives exactly, whatever
-/// the alpha), and alpha is `round(alpha)`.
-///
-/// Four pixels at a time without branches (`floor(x + 0.5)` done exactly in float lanes, one
-/// 16-byte store); the last `n % 4` pixels go through `unpremultiply_one`, which computes the
-/// same values.
+/// `out[o ..]`. Kept for horizontal-only rows and direct unit tests.
 priv fn unpremultiply_row(line: [f32], n: u64, mut out: [u8], o: u64) {
-    let half = std.simd.f32x4.splat(0.5)
-    let quads = n / 4
-    for q in 0..quads {
-        let at = q * 16
+    unpremultiply_row_mode(line, n, false, mut out, o)
+}
+
+priv fn unpremultiply_row_mode(line: [f32], n: u64, opaque: bool, mut out: [u8], o: u64) {
+    let bytes = n * 4
+    if bytes > line.len() || o > out.len() || bytes > out.len() - o { return }
+    let octs = n / 8
+    if octs > 0 {
+        let lim = octs * 32
+        let ls = line[0..lim]
+        for g in 0..octs {
+            let at = g * 32
+            emit_8px_f32(
+                std.simd.f32x8.load_slice(ls, at),
+                std.simd.f32x8.load_slice(ls, at + 8),
+                std.simd.f32x8.load_slice(ls, at + 16),
+                std.simd.f32x8.load_slice(ls, at + 24),
+                opaque, mut out, o + at,
+            )
+        }
+    }
+    let done = octs * 8
+    if done + 4 <= n {
+        let at = done * 4
         let v0 = std.simd.f32x8.load_slice(line, at)
         let v1 = std.simd.f32x8.load_slice(line, at + 8)
-        let a = std.simd.f32x4.clamp(std.simd.f32x4.from_array([v0.lane(3), v0.lane(7), v1.lane(3), v1.lane(7)]), 0.0, 255.0)
-        let keep = a >= half
-        let s = std.simd.f32x4.select(keep, std.simd.f32x4.splat(255.0) / a, std.simd.f32x4.splat(0.0))
-        let lo = unpremultiply_pair(v0, a.lane(0), a.lane(1), s.lane(0), s.lane(1))
-        let hi = unpremultiply_pair(v1, a.lane(2), a.lane(3), s.lane(2), s.lane(3))
-        store_low_bytes(lo, hi, mut out, o + at)
+        if opaque {
+            let half = std.simd.f32x8.splat(0.5f32)
+            let b0 = floor_biased(std.simd.f32x8.clamp(v0, 0.0f32, 255.0f32) + half)
+            let b1 = floor_biased(std.simd.f32x8.clamp(v1, 0.0f32, 255.0f32) + half)
+            store_low_bytes(b0, b1, true, mut out, o + at)
+        } else {
+            let a = std.simd.f32x4.clamp(std.simd.f32x4.from_array([v0.lane(3), v0.lane(7), v1.lane(3), v1.lane(7)]), 0.0, 255.0)
+            let keep = a >= std.simd.f32x4.splat(0.5)
+            let s = std.simd.f32x4.select(keep, std.simd.f32x4.splat(255.0) / a, std.simd.f32x4.splat(0.0))
+            let lo = unpremultiply_pair(v0, a.lane(0), a.lane(1), s.lane(0), s.lane(1))
+            let hi = unpremultiply_pair(v1, a.lane(2), a.lane(3), s.lane(2), s.lane(3))
+            store_low_bytes(lo, hi, false, mut out, o + at)
+        }
+        done += 4
     }
-    for x in quads * 4..n {
-        unpremultiply_one(line, x, mut out, o + x * 4)
+    for x in done..n {
+        if opaque {
+            emit_1px_f32(std.simd.f32x4.load_slice(line, x * 4), true, mut out, o + x * 4)
+        } else {
+            unpremultiply_one(line, x, mut out, o + x * 4)
+        }
     }
 }
 
@@ -245,55 +600,371 @@ priv fn unpremultiply_one(line: [f32], x: u64, mut out: [u8], p: u64) {
     }
 }
 
-/// One output row of the vertical pass: `line[k] = sum_j w[wat + j] * rows[offs[j] + k]` for
-/// every `k < line.len()` (a multiple of 4), accumulated in registers in tap order
-/// (`j = 0, 1, ..`) with one fused multiply-add per tap, starting from `+0.0`.
-priv fn vertical_row(rows: [f32], offs: [u64], n: u64, w: [f32], wat: u64, mut line: [f32]) {
-    let len = line.len()
-    let k: u64 = 0
-    // 32 floats (8 pixels) per pass over the taps, so each weight and row offset is read once
-    // for four vectors; every lane still sees the same fma sequence.
-    while k + 32 <= len {
-        let a0 = std.simd.f32x8.splat(0.0)
-        let a1 = std.simd.f32x8.splat(0.0)
-        let a2 = std.simd.f32x8.splat(0.0)
-        let a3 = std.simd.f32x8.splat(0.0)
-        for j in 0..n {
-            let wt = std.simd.f32x8.splat(w[wat + j])
-            let at = offs[j] + k
-            a0 = std.simd.f32x8.fma(wt, std.simd.f32x8.load_slice(rows, at), a0)
-            a1 = std.simd.f32x8.fma(wt, std.simd.f32x8.load_slice(rows, at + 8), a1)
-            a2 = std.simd.f32x8.fma(wt, std.simd.f32x8.load_slice(rows, at + 16), a2)
-            a3 = std.simd.f32x8.fma(wt, std.simd.f32x8.load_slice(rows, at + 24), a3)
+/// Emits one `f32x4` pixel directly to `out[p .. p + 4]`.
+@inline(always)
+priv fn emit_1px_f32(v: simd<f32, 4>, opaque: bool, mut out: [u8], p: u64) {
+    if opaque {
+        let c = std.simd.f32x4.clamp(v, 0.0f32, 255.0f32)
+        let q = std.simd.f32x4.to_i32(c + std.simd.f32x4.splat(0.5f32))
+        out[p] = std.simd.i32x4.lane(q, 0).to_u8()
+        out[p + 1] = std.simd.i32x4.lane(q, 1).to_u8()
+        out[p + 2] = std.simd.i32x4.lane(q, 2).to_u8()
+        out[p + 3] = 255u8
+    } else {
+        let a = std.f32.clamp(std.simd.f32x4.lane(v, 3), 0.0f32, 255.0f32)
+        if a < 0.5f32 {
+            out[p] = 0
+            out[p + 1] = 0
+            out[p + 2] = 0
+            out[p + 3] = 0
+        } else {
+            let c = std.simd.f32x4.clamp(v * std.simd.f32x4.splat(255.0f32 / a), 0.0f32, 255.0f32)
+            let q = std.simd.f32x4.to_i32(c + std.simd.f32x4.splat(0.5f32))
+            out[p] = std.simd.i32x4.lane(q, 0).to_u8()
+            out[p + 1] = std.simd.i32x4.lane(q, 1).to_u8()
+            out[p + 2] = std.simd.i32x4.lane(q, 2).to_u8()
+            out[p + 3] = (a + 0.5f32).to_u8()
         }
-        std.simd.f32x8.store_slice(a0, mut line, k)
-        std.simd.f32x8.store_slice(a1, mut line, k + 8)
-        std.simd.f32x8.store_slice(a2, mut line, k + 16)
-        std.simd.f32x8.store_slice(a3, mut line, k + 24)
-        k += 32
     }
-    while k + 8 <= len {
-        let acc = std.simd.f32x8.splat(0.0)
-        for j in 0..n {
-            let s = std.simd.f32x8.load_slice(rows, offs[j] + k)
-            acc = std.simd.f32x8.fma(std.simd.f32x8.splat(w[wat + j]), s, acc)
-        }
-        std.simd.f32x8.store_slice(acc, mut line, k)
-        k += 8
+}
+
+/// Dedicated 6-tap fused vertical + unpremultiply pass (zero inner bounds checks via pre-slicing).
+priv fn vert_emit_6(
+    r0: [f32], r1: [f32], r2: [f32], r3: [f32], r4: [f32], r5: [f32],
+    w0: f32, w1: f32, w2: f32, w3: f32, w4: f32, w5: f32,
+    ow: u64, opaque: bool, mut out_row: [u8],
+) {
+    let len = ow * 4
+    if r0.len() < len || r1.len() < len || r2.len() < len || r3.len() < len || r4.len() < len || r5.len() < len || out_row.len() < len {
+        return
     }
-    if k < len {
-        let acc = std.simd.f32x4.splat(0.0)
-        for j in 0..n {
-            let s = std.simd.f32x4.load_slice(rows, offs[j] + k)
-            acc = std.simd.f32x4.fma(std.simd.f32x4.splat(w[wat + j]), s, acc)
+    let octs = ow / 8
+    let lim = octs * 32
+    if octs > 0 {
+        let s0 = r0[0..lim]; let s1 = r1[0..lim]; let s2 = r2[0..lim]
+        let s3 = r3[0..lim]; let s4 = r4[0..lim]; let s5 = r5[0..lim]
+        let v0 = std.simd.f32x8.splat(w0); let v1 = std.simd.f32x8.splat(w1); let v2 = std.simd.f32x8.splat(w2)
+        let v3 = std.simd.f32x8.splat(w3); let v4 = std.simd.f32x8.splat(w4); let v5 = std.simd.f32x8.splat(w5)
+        for g in 0..octs {
+            let k = g * 32
+            let a0 = v0 * std.simd.f32x8.load_slice(s0, k)
+            let a1 = v0 * std.simd.f32x8.load_slice(s0, k + 8)
+            let a2 = v0 * std.simd.f32x8.load_slice(s0, k + 16)
+            let a3 = v0 * std.simd.f32x8.load_slice(s0, k + 24)
+            a0 = std.simd.f32x8.fma(v1, std.simd.f32x8.load_slice(s1, k), a0)
+            a1 = std.simd.f32x8.fma(v1, std.simd.f32x8.load_slice(s1, k + 8), a1)
+            a2 = std.simd.f32x8.fma(v1, std.simd.f32x8.load_slice(s1, k + 16), a2)
+            a3 = std.simd.f32x8.fma(v1, std.simd.f32x8.load_slice(s1, k + 24), a3)
+            a0 = std.simd.f32x8.fma(v2, std.simd.f32x8.load_slice(s2, k), a0)
+            a1 = std.simd.f32x8.fma(v2, std.simd.f32x8.load_slice(s2, k + 8), a1)
+            a2 = std.simd.f32x8.fma(v2, std.simd.f32x8.load_slice(s2, k + 16), a2)
+            a3 = std.simd.f32x8.fma(v2, std.simd.f32x8.load_slice(s2, k + 24), a3)
+            a0 = std.simd.f32x8.fma(v3, std.simd.f32x8.load_slice(s3, k), a0)
+            a1 = std.simd.f32x8.fma(v3, std.simd.f32x8.load_slice(s3, k + 8), a1)
+            a2 = std.simd.f32x8.fma(v3, std.simd.f32x8.load_slice(s3, k + 16), a2)
+            a3 = std.simd.f32x8.fma(v3, std.simd.f32x8.load_slice(s3, k + 24), a3)
+            a0 = std.simd.f32x8.fma(v4, std.simd.f32x8.load_slice(s4, k), a0)
+            a1 = std.simd.f32x8.fma(v4, std.simd.f32x8.load_slice(s4, k + 8), a1)
+            a2 = std.simd.f32x8.fma(v4, std.simd.f32x8.load_slice(s4, k + 16), a2)
+            a3 = std.simd.f32x8.fma(v4, std.simd.f32x8.load_slice(s4, k + 24), a3)
+            a0 = std.simd.f32x8.fma(v5, std.simd.f32x8.load_slice(s5, k), a0)
+            a1 = std.simd.f32x8.fma(v5, std.simd.f32x8.load_slice(s5, k + 8), a1)
+            a2 = std.simd.f32x8.fma(v5, std.simd.f32x8.load_slice(s5, k + 16), a2)
+            a3 = std.simd.f32x8.fma(v5, std.simd.f32x8.load_slice(s5, k + 24), a3)
+            emit_8px_f32(a0, a1, a2, a3, opaque, mut out_row, k)
         }
-        std.simd.f32x4.store_slice(acc, mut line, k)
+    }
+    let u0 = std.simd.f32x4.splat(w0); let u1 = std.simd.f32x4.splat(w1); let u2 = std.simd.f32x4.splat(w2)
+    let u3 = std.simd.f32x4.splat(w3); let u4 = std.simd.f32x4.splat(w4); let u5 = std.simd.f32x4.splat(w5)
+    for x in octs * 8..ow {
+        let k = x * 4
+        let acc = u0 * std.simd.f32x4.load_slice(r0, k)
+        acc = std.simd.f32x4.fma(u1, std.simd.f32x4.load_slice(r1, k), acc)
+        acc = std.simd.f32x4.fma(u2, std.simd.f32x4.load_slice(r2, k), acc)
+        acc = std.simd.f32x4.fma(u3, std.simd.f32x4.load_slice(r3, k), acc)
+        acc = std.simd.f32x4.fma(u4, std.simd.f32x4.load_slice(r4, k), acc)
+        acc = std.simd.f32x4.fma(u5, std.simd.f32x4.load_slice(r5, k), acc)
+        emit_1px_f32(acc, opaque, mut out_row, k)
+    }
+}
+
+/// Fused vertical + unpremultiply pass for arbitrary tap counts.
+/// Keeps 32 floats (8 pixels) in registers across all taps and emits directly to `out_row`.
+priv fn vert_emit_row(
+    rows: [f32], offs: [u64], n: u64, w: [f32], wat: u64,
+    ow: u64, opaque: bool, mut out_row: [u8],
+) {
+    let len = ow * 4
+    let rlen = rows.len()
+    if len == 0 || out_row.len() < len || n > offs.len() || wat > w.len() || n > w.len() - wat || len > rlen {
+        return
+    }
+    let rlim = rlen - len
+    if n == 6 {
+        let o0 = offs[0]; let o1 = offs[1]; let o2 = offs[2]
+        let o3 = offs[3]; let o4 = offs[4]; let o5 = offs[5]
+        if o0 <= rlim && o1 <= rlim && o2 <= rlim && o3 <= rlim && o4 <= rlim && o5 <= rlim {
+            vert_emit_6(
+                rows[o0..o0 + len], rows[o1..o1 + len], rows[o2..o2 + len],
+                rows[o3..o3 + len], rows[o4..o4 + len], rows[o5..o5 + len],
+                w[wat], w[wat + 1], w[wat + 2], w[wat + 3], w[wat + 4], w[wat + 5],
+                ow, opaque, mut out_row,
+            )
+            return
+        }
+    }
+    let octs = ow / 8
+    if octs > 0 {
+        for g in 0..octs {
+            let k = g * 32
+            let a0 = std.simd.f32x8.splat(0.0f32)
+            let a1 = a0
+            let a2 = a0
+            let a3 = a0
+            for j in 0..n {
+                let wt = std.simd.f32x8.splat(w[wat + j])
+                let at = offs[j] + k
+                a0 = std.simd.f32x8.fma(wt, std.simd.f32x8.load_slice(rows, at), a0)
+                a1 = std.simd.f32x8.fma(wt, std.simd.f32x8.load_slice(rows, at + 8), a1)
+                a2 = std.simd.f32x8.fma(wt, std.simd.f32x8.load_slice(rows, at + 16), a2)
+                a3 = std.simd.f32x8.fma(wt, std.simd.f32x8.load_slice(rows, at + 24), a3)
+            }
+            emit_8px_f32(a0, a1, a2, a3, opaque, mut out_row, k)
+        }
+    }
+    for x in octs * 8..ow {
+        let k = x * 4
+        let acc = std.simd.f32x4.splat(0.0f32)
+        for j in 0..n {
+            let wt = std.simd.f32x4.splat(w[wat + j])
+            acc = std.simd.f32x4.fma(wt, std.simd.f32x4.load_slice(rows, offs[j] + k), acc)
+        }
+        emit_1px_f32(acc, opaque, mut out_row, k)
+    }
+}
+
+/// Precomputed two-axis Lanczos3 resampling plan, shareable across worker threads.
+/// When `src_rgb_stride == 0`, `src` is tightly packed RGBA8 (`iw * 4` bytes/row).
+/// When `src_rgb_stride > 0`, `src` is strided opaque RGB8 with row `y` at `y * src_rgb_stride + 1`.
+pub struct Plan {
+    iw: u64
+    ih: u64
+    ow: u64
+    oh: u64
+    need_h: bool
+    need_v: bool
+    opaque: bool
+    src_rgb_stride: u64
+    htaps: Taps
+    vtaps: Taps
+}
+
+/// Builds a shareable Lanczos3 plan for resizing packed RGBA8 `w x h` to `out_w x out_h`.
+pub fn Plan.new(w: u32, h: u32, out_w: u32, out_h: u32, opaque: bool) -> Plan
+    requires w > 0 && h > 0 && out_w > 0 && out_h > 0
+{
+    Plan.new_with_stride(w, h, out_w, out_h, opaque, 0)
+}
+
+/// Builds a shareable Lanczos3 plan for resizing strided opaque RGB8 (`y * stride + 1`).
+pub fn Plan.new_rgb_strided(w: u32, h: u32, stride: u64, out_w: u32, out_h: u32) -> Plan
+    requires w > 0 && h > 0 && out_w > 0 && out_h > 0 && stride > 0
+{
+    Plan.new_with_stride(w, h, out_w, out_h, true, stride)
+}
+
+priv fn Plan.new_with_stride(w: u32, h: u32, out_w: u32, out_h: u32, opaque: bool, src_rgb_stride: u64) -> Plan
+    requires w > 0 && h > 0 && out_w > 0 && out_h > 0
+{
+    let iw = w.to_u64()
+    let ih = h.to_u64()
+    let ow = out_w.to_u64()
+    let oh = out_h.to_u64()
+    let need_h = iw != ow
+    let need_v = ih != oh
+    let htaps = lanczos3_taps(iw, ow)
+    let vtaps = if need_v { lanczos3_taps(ih, oh) } else { Taps { first: [], count: [], weights: [], pair_weights: [], pair_off: [], stride: 1 } }
+    Plan { iw, ih, ow, oh, need_h, need_v, opaque, src_rgb_stride, htaps, vtaps }
+}
+
+@inline(always)
+priv fn stage_src_row(plan: Plan, src: [u8], sy: u64, mut dst: [f32], dst_at: u64) {
+    if plan.src_rgb_stride > 0 {
+        widen_rgb_row_simd(src, sy * plan.src_rgb_stride + 1, plan.iw, mut dst, dst_at)
+    } else {
+        premultiply_row_simd(src, sy * plan.iw * 4, plan.iw, plan.opaque, mut dst, dst_at)
+    }
+}
+
+/// Renders output rows `y0 .. y1` one row at a time into two L1-resident `ow * 4`-byte rolling
+/// buffers (`cur`, `prev`) and calls `on_row(oy, cur, above)` while `cur` is hot in L1 cache.
+/// When `y0 > 0`, row `y0 - 1` is rendered first so `above` is populated for `y0` (empty for `oy == 0`).
+pub fn Plan.render_rows_pairs(
+    plan: Plan, src: [u8], y0: u64, y1: u64, on_row: (u64, [u8], [u8]) -> (),
+) {
+    if y0 >= y1 || y1 > plan.oh { return }
+    let iw = plan.iw
+    let ih = plan.ih
+    let ow = plan.ow
+    let rstride = ow * 4
+    let pm_stride = iw * 4 + 4
+    let r_start = if y0 > 0 { y0 - 1 } else { 0 }
+    let prev = Vec.zeroed_u8(rstride)
+    let cur = Vec.zeroed_u8(rstride)
+    if !plan.need_v {
+        let row = Vec.filled(pm_stride, 0.0f32)
+        let line = Vec.filled(rstride, 0.0f32)
+        for oy in r_start..y1 {
+            if plan.need_h {
+                stage_src_row(plan, src, oy, mut row, 0)
+                filter_1row_f32x8(row, plan.htaps, mut line, 0)
+                unpremultiply_row_mode(line, ow, plan.opaque, mut cur, 0)
+            } else if plan.src_rgb_stride > 0 {
+                let s_at = oy * plan.src_rgb_stride + 1
+                for x in 0..ow {
+                    cur[x * 4] = src[s_at + x * 3]
+                    cur[x * 4 + 1] = src[s_at + x * 3 + 1]
+                    cur[x * 4 + 2] = src[s_at + x * 3 + 2]
+                    cur[x * 4 + 3] = 255u8
+                }
+            } else {
+                let s_at = oy * rstride
+                let _ = std.slice.copy_bytes(mut cur.view_of_mut(), src[s_at..s_at + rstride])
+            }
+            if oy >= y0 {
+                if oy > 0 {
+                    on_row(oy, cur.view_of(), prev.view_of())
+                } else {
+                    on_row(oy, cur.view_of(), prev.view_of()[0..0])
+                }
+            }
+            std.mem.swap(mut prev, mut cur)
+        }
+        return
+    }
+    let cap = plan.vtaps.stride + 3
+    let ring = Vec.filled(cap * rstride, 0.0f32)
+    let pm4 = Vec.filled(pm_stride * 4, 0.0f32)
+    let offs = Vec.filled(plan.vtaps.stride, 0u64)
+    let vw: [f32] = plan.vtaps.weights
+    let next = plan.vtaps.first[r_start]
+    for oy in r_start..y1 {
+        let first = plan.vtaps.first[oy]
+        let n = plan.vtaps.count[oy]
+        if next < first {
+            next = first
+        }
+        while next < first + n {
+            if plan.need_h && next + 4 <= ih && (next + 3) - first < cap {
+                stage_src_row(plan, src, next, mut pm4, 0)
+                stage_src_row(plan, src, next + 1, mut pm4, pm_stride)
+                stage_src_row(plan, src, next + 2, mut pm4, pm_stride * 2)
+                stage_src_row(plan, src, next + 3, mut pm4, pm_stride * 3)
+                let pv = pm4.view_of()
+                let o0 = (next % cap) * rstride
+                let o1 = ((next + 1) % cap) * rstride
+                let o2 = ((next + 2) % cap) * rstride
+                let o3 = ((next + 3) % cap) * rstride
+                filter_4rows_f32x8(
+                    pv[0..pm_stride], pv[pm_stride..pm_stride * 2],
+                    pv[pm_stride * 2..pm_stride * 3], pv[pm_stride * 3..pm_stride * 4],
+                    plan.htaps, mut ring, o0, o1, o2, o3,
+                )
+                next += 4
+            } else {
+                let at = (next % cap) * rstride
+                if plan.need_h {
+                    stage_src_row(plan, src, next, mut pm4, 0)
+                    filter_1row_f32x8(pm4.view_of()[0..pm_stride], plan.htaps, mut ring, at)
+                } else {
+                    stage_src_row(plan, src, next, mut ring, at)
+                }
+                next += 1
+            }
+        }
+        for j in 0..n {
+            offs[j] = ((first + j) % cap) * rstride
+        }
+        let cur_slice = cur.view_of_mut()
+        vert_emit_row(ring, offs, n, vw, oy * plan.vtaps.stride, ow, plan.opaque, mut cur_slice)
+        if oy >= y0 {
+            if oy > 0 {
+                on_row(oy, cur.view_of(), prev.view_of())
+            } else {
+                on_row(oy, cur.view_of(), prev.view_of()[0..0])
+            }
+        }
+        std.mem.swap(mut prev, mut cur)
+    }
+}
+
+/// Renders output rows `oy_start .. oy_end` into `band` (which holds `(oy_end - oy_start) * ow * 4`
+/// bytes) using a band-local ring buffer. Produces identical bytes to the single-band loop.
+priv fn resize_band_v(
+    src: [u8], iw: u64, ih: u64, ow: u64,
+    need_h: bool, opaque: bool, htaps: Taps, vtaps: Taps,
+    oy_start: u64, oy_end: u64, mut band: [u8],
+) {
+    let rstride = ow * 4
+    let pm_stride = iw * 4 + 4
+    let cap = vtaps.stride + 3
+    let ring = Vec.filled(cap * rstride, 0.0f32)
+    let pm4 = Vec.filled(pm_stride * 4, 0.0f32)
+    let offs = Vec.filled(vtaps.stride, 0u64)
+    let vw: [f32] = vtaps.weights
+    let next: u64 = if oy_start < oy_end { vtaps.first[oy_start] } else { 0 }
+    for oy in oy_start..oy_end {
+        let first = vtaps.first[oy]
+        let n = vtaps.count[oy]
+        if next < first {
+            next = first
+        }
+        while next < first + n {
+            if need_h && next + 4 <= ih && (next + 3) - first < cap {
+                premultiply_row_simd(src, next * iw * 4, iw, opaque, mut pm4, 0)
+                premultiply_row_simd(src, (next + 1) * iw * 4, iw, opaque, mut pm4, pm_stride)
+                premultiply_row_simd(src, (next + 2) * iw * 4, iw, opaque, mut pm4, pm_stride * 2)
+                premultiply_row_simd(src, (next + 3) * iw * 4, iw, opaque, mut pm4, pm_stride * 3)
+                let pv = pm4.view_of()
+                let o0 = (next % cap) * rstride
+                let o1 = ((next + 1) % cap) * rstride
+                let o2 = ((next + 2) % cap) * rstride
+                let o3 = ((next + 3) % cap) * rstride
+                filter_4rows_f32x8(
+                    pv[0..pm_stride], pv[pm_stride..pm_stride * 2],
+                    pv[pm_stride * 2..pm_stride * 3], pv[pm_stride * 3..pm_stride * 4],
+                    htaps, mut ring, o0, o1, o2, o3,
+                )
+                next += 4
+            } else {
+                let at = (next % cap) * rstride
+                if need_h {
+                    premultiply_row_simd(src, next * iw * 4, iw, opaque, mut pm4, 0)
+                    filter_1row_f32x8(pm4.view_of()[0..pm_stride], htaps, mut ring, at)
+                } else {
+                    premultiply_row_simd(src, next * iw * 4, iw, opaque, mut ring, at)
+                }
+                next += 1
+            }
+        }
+        for j in 0..n {
+            offs[j] = ((first + j) % cap) * rstride
+        }
+        let local_y = oy - oy_start
+        vert_emit_row(ring, offs, n, vw, oy * vtaps.stride, ow, opaque, mut band[local_y * rstride..(local_y + 1) * rstride])
     }
 }
 
 /// Resizes straight-alpha RGBA8 `src` (w*h*4 bytes, row-major) to out_w x out_h with Lanczos3,
 /// premultiplied internally. Returns straight-alpha RGBA8, out_w*out_h*4 bytes.
 pub fn resize_rgba(src: [u8], w: u32, h: u32, out_w: u32, out_h: u32) -> Vec<u8>
+    requires w > 0 && h > 0 && out_w > 0 && out_h > 0 && src.len() == w.to_u64() * h.to_u64() * 4
+{
+    resize_rgba_mode(src, w, h, out_w, out_h, opaque_fast(src))
+}
+
+/// Same as `resize_rgba`, taking a precomputed `opaque` flag (true when every source alpha == 255).
+priv fn resize_rgba_mode(src: [u8], w: u32, h: u32, out_w: u32, out_h: u32, opaque: bool) -> Vec<u8>
     requires w > 0 && h > 0 && out_w > 0 && out_h > 0 && src.len() == w.to_u64() * h.to_u64() * 4
 {
     let iw = w.to_u64()
@@ -309,48 +980,80 @@ pub fn resize_rgba(src: [u8], w: u32, h: u32, out_w: u32, out_h: u32) -> Vec<u8>
     let need_h = iw != ow
     let need_v = ih != oh
     let htaps = lanczos3_taps(iw, ow)
-    let row = Vec.filled(iw * 4, 0.0f32)
-    let line = Vec.filled(ow * 4, 0.0f32)
+    let pm_stride = iw * 4 + 4
     if !need_v {
-        // Horizontal only: each row goes straight from source to output.
+        let row = Vec.filled(pm_stride, 0.0f32)
+        let line = Vec.filled(ow * 4, 0.0f32)
         for y in 0..ih {
-            premultiply_row(src, y * iw * 4, iw, mut row, 0)
-            filter_row(row, htaps, mut line, 0)
-            unpremultiply_row(line, ow, mut out, y * ow * 4)
+            premultiply_row_simd(src, y * iw * 4, iw, opaque, mut row, 0)
+            filter_1row_f32x8(row, htaps, mut line, 0)
+            unpremultiply_row_mode(line, ow, opaque, mut out, y * ow * 4)
         }
         return out
     }
     let vtaps = lanczos3_taps(ih, oh)
-    // Horizontally filtered rows live in a ring of `cap` rows: an output row's window is never
-    // longer than the stride, and windows only move forward, so it always holds the window.
-    let rstride = ow * 4
-    let cap = vtaps.stride
-    let ring = Vec.filled(cap * rstride, 0.0f32)
-    let offs = Vec.filled(cap, 0u64)
-    let vw: [f32] = vtaps.weights
-    // Next source row to filter into the ring; rows no output reads are skipped.
-    let next: u64 = 0
-    for oy in 0..oh {
-        let first = vtaps.first[oy]
-        let n = vtaps.count[oy]
-        if next < first {
-            next = first
-        }
-        while next < first + n {
-            let at = (next % cap) * rstride
-            if need_h {
-                premultiply_row(src, next * iw * 4, iw, mut row, 0)
-                filter_row(row, htaps, mut ring, at)
-            } else {
-                premultiply_row(src, next * iw * 4, iw, mut ring, at)
-            }
-            next += 1
-        }
-        for j in 0..n {
-            offs[j] = ((first + j) % cap) * rstride
-        }
-        vertical_row(ring, offs, n, vw, oy * vtaps.stride, mut line)
-        unpremultiply_row(line, ow, mut out, oy * ow * 4)
+    let out_slice = out.view_of_mut()
+    resize_band_v(src, iw, ih, ow, need_h, opaque, htaps, vtaps, 0, oh, mut out_slice)
+    out
+}
+
+/// Multi-threaded Lanczos3 resize across `std.tasks.Tasks` workers.
+/// Falls back to single-threaded `resize_rgba_mode` when `Tasks.width() <= 1` or the image is small.
+/// Produces bit-identical output to `resize_rgba_mode` for any thread count.
+pub fn resize_rgba_par(src: [u8], w: u32, h: u32, out_w: u32, out_h: u32, opaque: bool) -> Vec<u8>
+    needs { std.tasks.Tasks }
+    requires w > 0 && h > 0 && out_w > 0 && out_h > 0 && src.len() == w.to_u64() * h.to_u64() * 4
+{
+    let iw = w.to_u64()
+    let ih = h.to_u64()
+    let ow = out_w.to_u64()
+    let oh = out_h.to_u64()
+    if iw == ow && ih == oh {
+        let same = Vec.with_capacity<u8>(src.len())
+        same.push_bytes(src)
+        return same
     }
+    let work = ow * oh + iw * ih
+    if work < 65_536 || oh < 16 || std.tasks.Tasks.width() <= 1 {
+        if !opaque {
+            return resize_rgba(src, w, h, out_w, out_h)
+        }
+        return resize_rgba_mode(src, w, h, out_w, out_h, true)
+    }
+    let threads = std.tasks.Tasks.width()
+    let out = Vec.zeroed_u8(ow * oh * 4)
+    let need_h = iw != ow
+    let need_v = ih != oh
+    let htaps = lanczos3_taps(iw, ow)
+    let out_stride = ow * 4
+    // Target ~2x workers bands so dynamic work-stealing balances load while keeping
+    // band boundary overlap (~vtaps.stride rows) tiny relative to band height.
+    let target_bands = std.num.min<u64>(threads * 2, oh / 8)
+    let bands = std.num.max<u64>(target_bands, 1)
+    let band_rows = (oh + bands - 1) / bands
+    let chunk_bytes = band_rows * out_stride
+    if !need_v {
+        let pm_stride = iw * 4 + 4
+        let out_slice = out.view_of_mut()
+        std.tasks.par_for_chunks_mut(mut out_slice, chunk_bytes, { chunk_idx, mut band =>
+            let y0 = chunk_idx * band_rows
+            let rows = band.len() / out_stride
+            let row = Vec.filled(pm_stride, 0.0f32)
+            let line = Vec.filled(out_stride, 0.0f32)
+            for dy in 0..rows {
+                premultiply_row_simd(src, (y0 + dy) * iw * 4, iw, opaque, mut row, 0)
+                filter_1row_f32x8(row, htaps, mut line, 0)
+                unpremultiply_row_mode(line, ow, opaque, mut band, dy * out_stride)
+            }
+        })
+        return out
+    }
+    let vtaps = lanczos3_taps(ih, oh)
+    let out_slice = out.view_of_mut()
+    std.tasks.par_for_chunks_mut(mut out_slice, chunk_bytes, { chunk_idx, mut band =>
+        let oy0 = chunk_idx * band_rows
+        let rows = band.len() / out_stride
+        resize_band_v(src, iw, ih, ow, need_h, opaque, htaps, vtaps, oy0, oy0 + rows, mut band)
+    })
     out
 }

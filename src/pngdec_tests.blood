@@ -1,0 +1,85 @@
+namespace blood_lanczos.pngdec
+
+priv fn build_mixed_rgb_png(w: u32, h: u32, filters: [u8]) -> (Vec<u8>, Vec<u8>) {
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    let rgba = Vec.with_capacity_u8(w64 * h64 * 4)
+    let stride = 1 + w64 * 3
+    let raw = Vec.zeroed_u8(h64 * stride)
+    let s: u32 = 0x51a7_3c9d
+    for y in 0..h64 {
+        for x in 0..w64 {
+            s = s ^ (s << 13)
+            s = s ^ (s >> 17)
+            s = s ^ (s << 5)
+            let r = ((s + (x * 7).to_u32()) & 255).to_u8()
+            let g = (((s >> 8) + (y * 11).to_u32()) & 255).to_u8()
+            let b = (((s >> 16) + ((x + y) * 5).to_u32()) & 255).to_u8()
+            rgba.push(r); rgba.push(g); rgba.push(b); rgba.push(255u8)
+        }
+    }
+    for y in 0..h64 {
+        let f = if y == 0 { 0u8 } else { filters[y % filters.len()] }
+        raw[y * stride] = f
+        for x in 0..w64 {
+            for c in 0..3u64 {
+                let v = rgba[(y * w64 + x) * 4 + c]
+                let a: u8 = if x > 0 { rgba[(y * w64 + x - 1) * 4 + c] } else { 0u8 }
+                let b: u8 = if y > 0 { rgba[((y - 1) * w64 + x) * 4 + c] } else { 0u8 }
+                let d: u8 = if y > 0 && x > 0 { rgba[((y - 1) * w64 + x - 1) * 4 + c] } else { 0u8 }
+                let pred: u8 = if f == 0u8 { 0u8 }
+                    else if f == 1u8 { a }
+                    else if f == 2u8 { b }
+                    else if f == 3u8 { ((a.to_u32() + b.to_u32()) >> 1).to_u8() }
+                    else { paeth_scalar(a.to_i32(), b.to_i32(), d.to_i32()) }
+                raw[y * stride + 1 + x * 3 + c] = v.wrapping_sub(pred)
+            }
+        }
+    }
+    let z = std.compress.deflate.deflate_zlib_level(raw, 1u8)
+    let png = Vec.with_capacity_u8(z.len() + 64)
+    png.push_bytes(b"\x89PNG\r\n\x1a\n")
+    // IHDR
+    let ihdr = Vec.new<u8>()
+    ihdr.push_u32_be(w); ihdr.push_u32_be(h)
+    ihdr.push(8u8); ihdr.push(2u8); ihdr.push(0u8); ihdr.push(0u8); ihdr.push(0u8)
+    png.push_u32_be(13u32)
+    let it = png.len()
+    png.push_bytes(b"IHDR"); png.push_bytes(ihdr)
+    png.push_u32_be(std.hash.crc32_from(0u32, png.view_of()[it..]))
+    // IDAT
+    png.push_u32_be(z.len().to_u32())
+    let dt = png.len()
+    png.push_bytes(b"IDAT"); png.push_bytes(z)
+    png.push_u32_be(std.hash.crc32_from(0u32, png.view_of()[dt..]))
+    // IEND
+    png.push_bytes(b"\x00\x00\x00\x00IEND\xae\x42\x60\x82")
+    (png, rgba)
+}
+
+test "wave8_rgb_up_paeth and decode_fast match image.png_decode on alternating Up/Paeth and all filters" {
+    let patterns: Vec<Vec<u8>> = [
+        [2, 4],
+        [4, 2, 4, 4, 2, 2, 4, 2],
+        [4],
+        [2],
+        [3],
+        [0, 1, 2, 3, 4],
+    ]
+    for pat in patterns {
+        let (png, want_rgba) = build_mixed_rgb_png(73, 25, pat)
+        let s = blood_lanczos.pngio.scan(png)?
+        let dec = decode_fast(png, s)?
+        let .RgbStrided { w, h, stride, raw } = dec else { assert false; return }
+        assert w == 73 && h == 25 && stride == 1 + 73 * 3
+        for y in 0..25u64 {
+            for x in 0..73u64 {
+                let ro = y * stride + 1 + x * 3
+                let ao = (y * 73 + x) * 4
+                assert raw[ro] == want_rgba[ao]
+                assert raw[ro + 1] == want_rgba[ao + 1]
+                assert raw[ro + 2] == want_rgba[ao + 2]
+            }
+        }
+    }
+}
