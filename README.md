@@ -79,7 +79,7 @@ shows this, and the test "premultiplication proof" checks it.
 **Speed.** Zero `unsafe` blocks across the entire codebase; all low-level performance helpers are safe Blood using `std.simd` and scoped `@overflow(wrap)` annotations:
 - **Multi-core parallelism (`std.tasks.PoolTasks`):** uses all available CPU cores by default (override with `BLOOD_THREADS=1` for single-threaded runs; tiny images `<32 KiB` raw / `<65,536` pixels bypass threading with zero pool overhead). 1-thread and 8-thread runs produce **SHA-256 byte-identical** PNGs.
 - **Resampling (`src/resample.blood`):** 4-way unrolled `u8x32` opacity scan (skipped when IHDR color type is 0/2 without `tRNS`), SIMD `u8x16 -> i32x8 -> f32x8` premultiply/widen (direct RGB8 widening without RGBA8 input expansion), 256-bit `f32x8` paired-tap horizontal pass batched 4 source rows at a time, and a fused vertical + unpremultiply pass keeping 8 pixels (`4 × f32x8`) in YMM registers straight to 2-swizzle `u8x16` byte packing.
-- **Fused stripe pipeline & parallel PNG encoder (`src/pngenc.blood`):** on large opaque images, each of up to 16 parallel stripes resamples into two L1-hot `ow * 4`-byte rolling row buffers (`std.mem.swap`), filters rows via stride-sampled 5-filter selection (scoring 1 of 8 rows, emitting intermediate rows directly via `image.png.filter_rgb_bulk_*`) into a reusable `<=512 KiB` L2-resident chunk buffer, and compresses with an L2-resident dual-table (`hash4` 2-way + `hash3`) SIMD LZ77 + canonical Dynamic Huffman encoder with RFC 1951 sync-flush stitching and associative `adler32_combine`. This eliminates both the full-frame RGBA8 output buffer (144–225 MB on big upscales) and the full-frame filtered raster buffer (108–169 MB).
+- **Fused stripe pipeline & parallel PNG encoder (`src/pngenc.blood`):** on large opaque images, each of up to 16 dynamic work-stealing stripes (`std.tasks.par_map_dynamic`) resamples into two L1-hot `ow * 4`-byte rolling row buffers (`std.mem.swap`), filters rows via stride-sampled 5-filter selection (scoring 1 of 8 rows, emitting intermediate rows directly via `image.png.filter_rgb_bulk_*`) into a reusable `<=512 KiB` L2-resident chunk buffer, and compresses with an L2-resident 15-bit 4-byte hash-chain (`u16` delta ring, depth 24, `max_lazy = 16`, 2-byte end-of-match reject) + O(1) 3-byte hash probe + 12,288-token canonical Dynamic Huffman encoder (`Balanced` default; set `BLOOD_LANCZOS_COMPRESS=fast` for the 2-way `hash4 + hash3` matcher) with RFC 1951 sync-flush stitching and associative `adler32_combine`. This eliminates both the full-frame RGBA8 output buffer (144–225 MB on big upscales) and the full-frame filtered raster buffer (108–169 MB).
 - **Direct RGB8 PNG decode (`src/pngdec.blood`):** for non-interlaced 8-bit RGB8 inputs without `tRNS`, skips redundant CRC-32 re-checking (already verified by `pngio.scan`), inflates into `h * (1 + 3*w)` bytes, and unfilters in-place with an 8-row `u8x32` mixed `Up`/`Paeth` diagonal wavefront (`wave8_rgb_up_paeth`), avoiding row compaction and RGB8→RGBA8 expansion.
 - **Low-level idioms explained:** `@overflow(wrap)` is confined strictly to wrapping SIMD/bit-twiddling/hash/Huffman helpers (keeping outer loop counters non-wrapping so Blood's prover and LLVM eliminate bounds checks); `[0u8; 32]` stack staging arrays in `f32x8_bits` / `store_low_bytes` / `pack_pair16` are zero-cost bitcasts eliminated by LLVM SROA (idiom from Blood's `pkg/image`).
 
@@ -190,6 +190,13 @@ cause with evidence:
   sums land just above the tie and Pillow's fixed-point sums land just below it. Each is within 1 of the exact value,
   but together they give a mean difference of 0.62.
 
+**Pixel changes vs baseline (`b581f39`).** Compared with the unoptimised scalar `b581f39` binary, **88 of 457**
+cases differ in output pixels (**71 of 440** committed cases excluding the git-ignored `big/` images); the other 369
+cases are pixel-identical. The **largest channel difference is 1** (`23,705` of `2,012,457,380` channel values,
+`0.00118%`), coming from 1-ULP `.5` rounding ties due to pairwise even/odd `f32x8` horizontal summation and skipping the
+opaque `255.0 / 254.99998` division. The Pillow comparison is completely unchanged: the **same 30 misses** out of 457,
+worst max abs diff **3**, worst mean **0.7750**.
+
 The Blood tests also check the maths without Pillow:
 - kernel values;
 - tap windows and normalisation for every factor;
@@ -203,36 +210,36 @@ Two of these tests were deliberately broken to show they catch a kernel that is 
 
 ## Performance
 
-**Where these numbers come from:** alternating runs (1 warm-up + 5 rounds per case, medians, `results/opt/bench_after.md`) comparing the original single-threaded baseline (`b581f39`), the optimized `opt-neon` release build (`blood build -o bin/blood_lanczos`) on **1 thread** (`BLOOD_THREADS=1`) and **8 threads** (default), and **Pillow 13.0.0** (single-threaded, zlib 1.3.1).
+**Where these numbers come from:** alternating runs (1 warm-up + 5–7 rounds per case, medians, `results/opt/bench_after.md`) comparing the original single-threaded baseline (`b581f39`), the optimized `opt-neon` release build (`blood build -o bin/blood_lanczos`) on **1 thread** (`BLOOD_THREADS=1`) and **8 threads** (default `Balanced` compression, plus optional `BLOOD_LANCZOS_COMPRESS=fast`), and **Pillow 13.0.0** (single-threaded, zlib 1.3.1).
 
 - **Machine and versions:** Intel Xeon (Sapphire/Emerald Rapids class) KVM guest, 8 vCPUs, 16 GB RAM, no swap. Blood 0.0.21 release build (x86-64-v3, AVX2+FMA; overflow and bounds checks on by default; 0 `unsafe`). Optional `--lto thin` adds another ~3–10% on 8-thread upscales; the table below uses plain `blood build`.
-- **Threads:** Blood uses `std.tasks.PoolTasks` (shown separately for `1T` and `8T`; **1T and 8T outputs are SHA-256 byte-identical on all 21/21 cases**). **Pillow runs on 1 thread**, and its total excludes ~45–50 ms of Python start-up while Blood totals are whole-process wall time (fork to exit).
-- **Compression / size trade-off:** Our parallel sync-flushed LZ77 + Dynamic Huffman encoder is **5–15× faster** than `pkg/image`'s single-threaded L5/L6 encoder (`24.0 ms` vs `363.2 ms` on `diagram x4`). Output files are **1.00–1.09×** of baseline (`0.99–1.08×` of Pillow) on all icons, diagrams, and downscales, and **1.13–1.17×** of baseline (`1.14–1.53×` of Pillow) on `ui_tab_picker` upscales (baseline `pkg/image` was already `1.30–1.31×` of Pillow on `ui_tab_picker x4/x5`). Keeping single-threaded `pkg/image` encoding (Commit `d678b72`) preserves exact baseline sizes at the cost of `~6–10×` slower encode (`406 ms` vs `59.4 ms` wall on `diagram x4`).
+- **Threads:** Blood uses `std.tasks.PoolTasks` (shown separately for `1T` and `8T`; **1T and 8T outputs are SHA-256 byte-identical on all 21/21 cases** in both `Balanced` and `Fast` modes). **Pillow runs on 1 thread**; the table reports Pillow's work-only time (`pil_total`, excluding ~45–55 ms of Python start-up) while Blood times are full process wall time (fork to exit).
+- **Compression default & optional `Fast` mode:** The default `Balanced` parallel DEFLATE (4-byte hash chain depth 24 + O(1) 3-byte hash + lazy matching) **matches or beats `b581f39` on file size** on every diagram (`0.991–1.004×` old, `0.936–0.984×` Pillow) and every `ui_tab_picker` downscale (`0.980–0.993×` old), stays within `+1.2–3.2%` of old (`0.974–0.989×` Pillow) on 17 MP downscales, and cuts the `ui_tab_picker` upscale size gap from `+13–17%` down to **`+4.2–6.6%`**. Setting `BLOOD_LANCZOS_COMPRESS=fast` (CLI unchanged) selects the lighter 2-way matcher for another `10–23 ms` off large 8T upscales (`ui_tab_picker x4`: `26.1` vs `36.1 ms`; `diagram x5`: `82.6` vs `105.4 ms`) at `+4–17%` larger files.
 
-| image | factor | output | Old Blood (1T) ms | New Blood (1T) ms | New Blood (8T) ms | Pillow (1T) ms | 1T vs Old | 8T vs Old | 8T vs Pillow | Old→New 8T RSS MB | New/Old (New/Pil) size |
-|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---|---|
-| icon 16x16 | 5 | 80x80 | 3.5 | 3.2 | **3.1** | 53.7 | 1.08× | **1.12×** | **17.4×** | 2.8 → 3.4 | 1.00× (0.97×) |
-| screenshot 844x390 | 2 | 1688x780 | 42.6 | 23.8 | **14.0** | 195.8 | 1.79× | **3.04×** | **14.0×** | 13.1 → 11.5 | 1.13× (1.14×) |
-| screenshot 844x390 | 4 | 3376x1560 | 155.2 | 68.4 | **26.5** | 498.0 | 2.27× | **5.86×** | **18.8×** | 40.5 → 20.0 | 1.16× (1.50×) |
-| screenshot 844x390 | 5 | 4220x1950 | 237.1 | 90.8 | **33.0** | 709.8 | 2.61× | **7.18×** | **21.5×** | 60.7 → 22.2 | 1.17× (1.53×) |
-| screenshot 844x390 | -4 | 211x98 | 8.3 | 7.0 | **6.8** | 65.3 | 1.20× | **1.23×** | **9.6×** | 3.9 → 4.4 | 1.05× (1.00×) |
-| diagram 1568x1434 | 2 | 3136x2868 | 204.8 | 77.2 | **31.2** | 596.9 | 2.65× | **6.57×** | **19.2×** | 63.0 → 25.2 | 1.07× (1.00×) |
-| diagram 1568x1434 | 4 | 6272x5736 | 636.9 | 229.0 | **59.4** | 2200.6 | 2.78× | **10.72×** | **37.0×** | 245.4 → **37.2** | 1.07× (1.05×) |
-| diagram 1568x1434 | 5 | 7840x7170 | 1002.6 | 329.9 | **93.4** | 3426.4 | 3.04× | **10.73×** | **36.7×** | 374.7 → **43.5** | 1.09× (1.08×) |
-| diagram 1568x1434 | -2 | 784x717 | 45.1 | 23.6 | **18.6** | 165.2 | 1.91× | **2.42×** | **8.9×** | 13.5 → 15.0 | 1.05× (1.01×) |
-| 17 MP diagram 2970x5856 | -2 | 1485x2928 | 263.7 | 124.2 | **76.2** | 779.2 | 2.12× | **3.46×** | **10.2×** | 85.8 → **65.6** | 1.08× (1.02×) |
-| 17 MP diagram 2970x5856 | -5 | 594x1171 | 209.7 | 100.3 | **66.4** | 609.0 | 2.09× | **3.16×** | **9.2×** | 71.8 → **61.9** | 1.06× (1.03×) |
+| image | factor | output | Old Blood (1T) ms | Bal (1T) ms | Bal (8T) ms | Fast (8T) ms | Pillow work (1T) ms | Bal 1T vs Old | Bal 8T vs Old | Bal 8T vs Pil | Old→Bal 8T RSS MiB | Bal/Old (Bal/Pil) size |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|
+| icon 16x16 | 5 | 80x80 | 3.2 | 3.2 | **3.1** | 3.0 | 51.0 | 1.00× | **1.04×** | **16.4×** | 2.9 → 3.3* | 1.000× (0.972×) |
+| screenshot 844x390 | 2 | 1688x780 | 43.6 | 38.6 | **15.1** | 13.9 | 200.6 | 1.13× | **2.90×** | **13.3×** | 13.1 → 12.0 | 1.042× (1.057×) |
+| screenshot 844x390 | 4 | 3376x1560 | 205.5 | 128.3 | **36.1** | 26.1 | 513.9 | 1.60× | **5.69×** | **14.2×** | 40.5 → 19.8 | 1.049× (1.361×) |
+| screenshot 844x390 | 5 | 4220x1950 | 224.9 | 168.9 | **41.3** | 28.9 | 708.8 | 1.33× | **5.44×** | **17.2×** | 60.7 → 22.4 | 1.066× (1.398×) |
+| screenshot 844x390 | -4 | 211x98 | 7.9 | 6.9 | **6.8** | 6.4 | 66.1 | 1.14× | **1.17×** | **9.8×** | 5.5 → 5.6 | 0.980× (0.932×) |
+| diagram 1568x1434 | 2 | 3136x2868 | 225.5 | 89.8 | **33.2** | 33.3 | 647.8 | 2.51× | **6.80×** | **19.5×** | 62.9 → 25.3 | 1.004× (0.936×) |
+| diagram 1568x1434 | 4 | 6272x5736 | 647.3 | 282.1 | **70.6** | 61.6 | 2188.6 | 2.29× | **9.16×** | **31.0×** | 245.4 → **37.5** | **0.991× (0.968×)** |
+| diagram 1568x1434 | 5 | 7840x7170 | 992.5 | 424.6 | **105.4** | 82.6 | 3337.9 | 2.34× | **9.42×** | **31.7×** | 374.7 → **43.6** | **0.997× (0.984×)** |
+| diagram 1568x1434 | -2 | 784x717 | 41.5 | 24.6 | **17.7** | 17.0 | 162.8 | 1.69× | **2.34×** | **9.2×** | 13.5 → 15.9 | 1.000× (0.959×) |
+| 17 MP diagram 2970x5856 | -2 | 1485x2928 | 271.5 | 128.1 | **71.3** | 73.3 | 780.7 | 2.12× | **3.81×** | **10.9×** | 85.8 → **65.8** | 1.032× (0.974×) |
+| 17 MP diagram 2970x5856 | -5 | 594x1171 | 198.5 | 99.6 | **69.5** | 67.0 | 594.9 | 1.99× | **2.86×** | **8.6×** | 71.8 → **62.2** | 1.013× (0.989×) |
 
-All 21 cases (including per-stage `decode / resample / encode / write` splits, 1T/8T RSS, and exact byte counts) are in `results/opt/bench_after.md` and `results/opt/bench_after.csv`.
+\* Icon floor-free RSS measured via `blood profile --bin` on `icon_favicon16.png 4` (`2.91 → 3.30 MiB`); launcher `ru_maxrss` floor is `5.54 MiB`. All 21 cases (including per-stage `decode / resample / encode / write` splits, `Balanced` vs `Fast` 1T/8T times, RSS, and exact byte counts) are in `results/opt/bench_after.md` and `results/opt/bench_after.csv`.
 
-**Per-stage headline summary (Old 1T → New 1T → New 8T, ms):**
-- `ui_tab_picker x2`: decode `1.8 → 1.8 → 1.7`, resample `12.5 → 4.1 → 1.7`, encode `23.7 → 13.3 → 4.4`, wall `42.6 → 23.8 → 14.0` (**3.04×**).
-- `diagram_sequence_dark x4`: decode `9.4 → 7.3 → 7.5`, resample `256.6 → 82.7 → 15.1`, encode `363.2 → 125.4 → 24.0`, wall `636.9 → 229.0 → 59.4` (**10.72×**; peak RSS `245.4 → 21.6 (1T) / 37.2 MB (8T)`).
-- `oversize_c4_components /2`: decode `65.1 → 48.9 → 48.4`, resample `151.9 → 52.9 → 11.7`, encode `45.3 → 14.0 → 4.1`, wall `263.7 → 124.2 → 76.2` (**3.46×**; peak RSS `85.8 → 55.9 (1T) / 65.6 MB (8T)`).
+**Per-stage headline summary (Old 1T → Balanced 1T → Balanced 8T, ms):**
+- `ui_tab_picker x2`: decode `1.9 → 1.8 → 1.8`, resample `12.9 → 4.2 → 1.3`, encode `24.2 → 28.0 → 6.1`, wall `43.6 → 38.6 → 15.1` (**2.90×**).
+- `diagram_sequence_dark x4`: decode `9.8 → 7.5 → 7.5`, resample `258.2 → 81.3 → 14.5`, encode `367.5 → 177.9 → 31.9`, wall `647.3 → 282.1 → 70.6` (**9.16×**; peak RSS `245.4 → 37.5 MiB`, size **0.991×** old / **0.968×** Pillow).
+- `oversize_c4_components /2`: decode `66.1 → 48.7 → 45.8`, resample `155.9 → 53.9 → 12.1`, encode `44.4 → 17.1 → 4.5`, wall `271.5 → 128.1 → 71.3` (**3.81×**; peak RSS `85.8 → 65.8 MiB`, size **0.974×** Pillow).
 
-**Techniques summary** (full catalogue with sources, kept vs rejected, in `results/opt/techniques.md`):
-- **Helped:** SIMD `u8x16 -> f32x8` premultiply + opaque fast path; 256-bit `f32x8` paired-tap 4-row batched horizontal pass; fused vertical + unpremultiply with 6-tap kernel and 2-swizzle byte packing (`blood bench` 1080p ×2 single-threaded `61.4 → 25.7 ms`); `PoolTasks` multi-core parallelism; parallel sync-flushed LZ77 + Dynamic Huffman PNG encoder (`adler32_combine`); fused L1-hot 2-row + L2-hot ≤512 KiB chunk streaming; stride-sampled PNG row filtering; direct strided RGB8 PNG decode with 8-row mixed `Up`/`Paeth` AVX2 diagonal wavefront.
-- **Did not help (reverted):** Q14/Q7 `i16x16.madd` (`VPMADDWD`) fixed-point resampler (2.5–3.1× slower than 4-way unrolled `f32x8` AVX2 FMA due to `zip16` unpack and scalar `i16` store overhead); aggressive LZ77 miss-skip (negligible speed gain, +1.5% size).
+**Techniques summary** (full public Blood codebase survey + catalogue of kept vs rejected experiments in `results/opt/techniques.md`):
+- **Helped:** SIMD `u8x16 -> f32x8` premultiply + opaque fast path; 256-bit `f32x8` paired-tap 4-row batched horizontal pass; fused vertical + unpremultiply with 6-tap kernel and 2-swizzle byte packing (`blood bench` 1080p ×2 single-threaded `61.4 → 25.7 ms`); `PoolTasks` multi-core parallelism + `par_map_dynamic(..., 1)` dynamic work-stealing (from `zaydiscold/gyrase`); parallel sync-flushed `Balanced` 4-byte hash-chain + O(1) 3-byte hash + lazy DEFLATE (`adler32_combine`); fused L1-hot 2-row + L2-hot ≤512 KiB chunk streaming; stride-sampled PNG row filtering; direct strided RGB8 PNG decode with 8-row mixed `Up`/`Paeth` AVX2 diagonal wavefront.
+- **Did not help (reverted):** Q14/Q7 `i16x16.madd` (`VPMADDWD`) fixed-point resampler (2.5–3.1× slower than 4-way unrolled `f32x8` AVX2 FMA); pre-packed `Vec<simd<f32, 8>>` tap weights (neutral/0.96–1.00× due to 4× larger L1d footprint); aggressive LZ77 miss-skip (negligible speed gain, +1.5% size).
 
 ## Known limits
 
@@ -243,8 +250,9 @@ All 21 cases (including per-stage `decode / resample / encode / write` splits, 1
 - Resampling is done on the stored values (usually sRGB gamma-encoded), not in linear light. Pillow does the same.
 - Single-stream zlib inflation during PNG decode remains single-threaded (~32 ms floor on the 17.4 MP diagram), making
   decode the dominant stage on very large downscales.
-- Parallel sync-flushed DEFLATE trades a modest file-size increase (`+4–9%` on diagrams/downscales, `+13–17%` on one
-  upscaled screenshot) for a `5–15×` faster encode.
+- Parallel sync-flushed DEFLATE (`Balanced` default) matches or beats `b581f39` on diagrams and downscales, with a
+  modest `+4–7%` size increase on upscaled UI screenshots (`BLOOD_LANCZOS_COMPRESS=fast` trades `+4–17%` size for
+  extra speed on large upscales).
 - File names that are not valid UTF-8 are refused as "no such file", because `std.os.args()` replaces bad bytes.
 - A symlink input gets its output next to the link, named after the link. If the output name is already a symlink, the
   link is replaced, never its target.
