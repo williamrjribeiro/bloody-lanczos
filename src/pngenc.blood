@@ -1297,7 +1297,7 @@ priv fn fused_opaque_stripe(
                     hint = image.png.filter_row_hint(cur, up, true, hint, mut dst)
                     need_score = false
                 } else {
-                    filter_rgb_direct(cur, up, hint, mut dst)
+                    filter_rgb_direct(cur, up, 2u8, mut dst)
                 }
             }
         } else {
@@ -1358,7 +1358,7 @@ priv fn filter_and_compress_stripe(
                 hint = image.png.filter_row_hint(cur, up, rgb, hint, mut dst)
                 need_score = false
             } else {
-                filter_rgb_direct(cur, up, hint, mut dst)
+                filter_rgb_direct(cur, up, 2u8, mut dst)
             }
         } else {
             let dst = raw.slice_mut(0u64, stride)
