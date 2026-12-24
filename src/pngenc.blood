@@ -48,6 +48,44 @@ const DIST_EXTRA: [u8; 30] = [
 
 const CL_ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
 
+priv fn rev_bits_const(code: u32, len: u64) -> u32 {
+    let r: u32 = 0u32
+    let c = code
+    for _ in 0..len {
+        r = (r << 1u32) | (c & 1u32)
+        c >>= 1u32
+    }
+    r
+}
+
+priv fn build_fixed_lit_codes() -> [u32; 286] {
+    let t = [0u32; 286]
+    for s in 0..144u64 {
+        t[s] = (rev_bits_const((48 + s).to_u32(), 8) << 5u32) | 8u32
+    }
+    for s in 144..256u64 {
+        t[s] = (rev_bits_const((400 + (s - 144)).to_u32(), 9) << 5u32) | 9u32
+    }
+    for s in 256..280u64 {
+        t[s] = (rev_bits_const((s - 256).to_u32(), 7) << 5u32) | 7u32
+    }
+    for s in 280..286u64 {
+        t[s] = (rev_bits_const((192 + (s - 280)).to_u32(), 8) << 5u32) | 8u32
+    }
+    t
+}
+
+priv fn build_fixed_dist_codes() -> [u32; 30] {
+    let t = [0u32; 30]
+    for c in 0..30u64 {
+        t[c] = (rev_bits_const(c.to_u32(), 5) << 5u32) | 5u32
+    }
+    t
+}
+
+const FIXED_LIT_CODES: [u32; 286] = build_fixed_lit_codes()
+const FIXED_DIST_CODES: [u32; 30] = build_fixed_dist_codes()
+
 priv fn build_len_code() -> [u8; 259] {
     let t = [0u8; 259]
     for code in 0..29u64 {
@@ -383,7 +421,72 @@ priv fn emit_stored_span(mut bw: BitsOut, mut out: Vec<u8>, data: [u8], from: u6
     }
 }
 
-/// Emits one Dynamic Huffman block for `toks[0..nt]` (falling back to Stored if smaller).
+/// Spells `toks[0..nt]` plus EOB (256) using packed `(rev_code << 5) | len` Huffman tables.
+@inline(always)
+@overflow(wrap)
+priv fn spell_huff_tokens(
+    mut bw: BitsOut, mut out: Vec<u8>,
+    toks: [u32], nt: u64,
+    lit_codes: [u32], dist_codes: [u32],
+    body_bits: u64,
+) {
+    let max_body_bytes = (body_bits + 7) / 8 + 24
+    let _ = out.write_zeroed_u8(max_body_bytes, { mut dst =>
+        let acc = bw.acc
+        let nb = bw.nb
+        let pos: u64 = 0
+        let dlim = if dst.len() >= 16 { dst.len() - 16 } else { 0 }
+        let ti: u64 = 0
+        while ti < nt && pos <= dlim {
+            let tok = toks[ti]
+            if (tok & 0x8000_0000u32) == 0u32 {
+                let lc0 = lit_codes[(tok & 255u32).to_u64()]
+                let w0 = (lc0 & 31u32).to_u64()
+                if ti + 1 < nt {
+                    let tok1 = toks[ti + 1]
+                    if (tok1 & 0x8000_0000u32) == 0u32 {
+                        let lc1 = lit_codes[(tok1 & 255u32).to_u64()]
+                        let w1 = (lc1 & 31u32).to_u64()
+                        let v01 = (lc0 >> 5u32).to_u64() | ((lc1 >> 5u32).to_u64() << (w0 & 63))
+                        fast_put_slice(mut acc, mut nb, mut pos, mut dst, v01, w0 + w1)
+                        ti += 2
+                        continue
+                    }
+                }
+                fast_put_slice(mut acc, mut nb, mut pos, mut dst, (lc0 >> 5u32).to_u64(), w0)
+            } else {
+                let lm3 = ((tok >> 15u32) & 511u32).to_u64()
+                let len = lm3 + 3
+                let lcode = LEN_CODE[len].to_u64()
+                let lc = lit_codes[257 + lcode]
+                let lex = LEN_EXTRA[lcode].to_u64()
+                let lbits = (lc & 31u32).to_u64()
+                let lval = (lc >> 5u32).to_u64() | ((len - LEN_BASE[lcode].to_u64()) << (lbits & 63))
+                let back = (tok & 0x7fffu32).to_u64()
+                let dist = back + 1
+                let dcode = dist_sym(dist)
+                let dc = dist_codes[dcode]
+                let dex = DIST_EXTRA[dcode].to_u64()
+                let dbits = (dc & 31u32).to_u64()
+                let dval = (dc >> 5u32).to_u64() | ((dist - DIST_BASE[dcode].to_u64()) << (dbits & 63))
+                let lw = lbits + lex
+                let dw = dbits + dex
+                // Combined length + extra + distance + extra <= 15 + 5 + 15 + 13 = 48 bits, fits in one 64-bit put.
+                fast_put_slice(mut acc, mut nb, mut pos, mut dst, lval | (dval << (lw & 63)), lw + dw)
+            }
+            ti += 1
+        }
+        let eob = lit_codes[256]
+        if pos <= dlim {
+            fast_put_slice(mut acc, mut nb, mut pos, mut dst, (eob >> 5u32).to_u64(), (eob & 31u32).to_u64())
+        }
+        bw.acc = acc
+        bw.nb = nb
+        pos
+    })
+}
+
+/// Emits the cheapest of Dynamic Huffman, Static (Fixed) Huffman, or Stored block for `toks[0..nt]`.
 /// Token encoding:
 /// - literal `b`: `b` (`0..=255`)
 /// - match `(len, dist)`: `0x8000_0000 | ((len - 3) << 15) | (dist - 1)`
@@ -480,7 +583,7 @@ priv fn emit_dynamic_block(
     let hclen: u64 = 19
     while hclen > 4 && cl_lens[CL_ORDER[hclen - 1].to_u64()] == 0u8 { hclen -= 1 }
 
-    // Exact bit cost of dynamic block vs stored block.
+    // Exact bit cost of dynamic, static (fixed), and stored blocks (libdeflate `deflate_flush_block`).
     let dyn_bits: u64 = 17 + hclen * 3
     for s in 0..19u64 {
         let f = cl_freq[s].to_u64()
@@ -489,19 +592,42 @@ priv fn emit_dynamic_block(
             dyn_bits += f * (cl_lens[s].to_u64() + ex)
         }
     }
-    for s in 0..257u64 {
-        dyn_bits += lit_freq[s].to_u64() * lit_lens[s].to_u64()
+    let static_bits: u64 = 3 + 7
+    for s in 0..144u64 {
+        let f = lit_freq[s].to_u64()
+        dyn_bits += f * lit_lens[s].to_u64()
+        static_bits += f * 8
     }
+    for s in 144..256u64 {
+        let f = lit_freq[s].to_u64()
+        dyn_bits += f * lit_lens[s].to_u64()
+        static_bits += f * 9
+    }
+    dyn_bits += lit_lens[256].to_u64()
     for c in 0..29u64 {
-        dyn_bits += lit_freq[257 + c].to_u64() * (lit_lens[257 + c].to_u64() + LEN_EXTRA[c].to_u64())
+        let f = lit_freq[257 + c].to_u64()
+        let ex = LEN_EXTRA[c].to_u64()
+        dyn_bits += f * (lit_lens[257 + c].to_u64() + ex)
+        let fl: u64 = if c < 23 { 7 } else { 8 }
+        static_bits += f * (fl + ex)
     }
     for c in 0..30u64 {
-        dyn_bits += dist_freq[c].to_u64() * (dist_lens[c].to_u64() + DIST_EXTRA[c].to_u64())
+        let f = dist_freq[c].to_u64()
+        let ex = DIST_EXTRA[c].to_u64()
+        dyn_bits += f * (dist_lens[c].to_u64() + ex)
+        static_bits += f * (5 + ex)
     }
     let stored_blocks = (raw_len + 65_534) / 65_535
-    let stored_bits = raw_len * 8 + stored_blocks * 40 + 7
-    if dyn_bits >= stored_bits {
+    let pad_bits = (8 - ((bw.nb + 3) & 7)) & 7
+    let stored_bits = 35 + pad_bits + (stored_blocks - 1) * 40 + raw_len * 8
+    if stored_bits <= dyn_bits && stored_bits <= static_bits {
         emit_stored_span(mut bw, mut out, data, block_start, block_end, last)
+        return
+    }
+    if static_bits <= dyn_bits {
+        let btype: u64 = if last { 3u64 } else { 2u64 }
+        put_bits(mut bw, mut out, btype, 3u64)
+        spell_huff_tokens(mut bw, mut out, toks, nt, FIXED_LIT_CODES, FIXED_DIST_CODES, static_bits)
         return
     }
 
@@ -534,61 +660,7 @@ priv fn emit_dynamic_block(
         }
     }
 
-    // Fast slice-backed 64-bit token spelling loop (batches pairs of consecutive literals into one store).
-    let max_body_bytes = (dyn_bits + 7) / 8 + 24
-    let _ = out.write_zeroed_u8(max_body_bytes, { mut dst =>
-        let acc = bw.acc
-        let nb = bw.nb
-        let pos: u64 = 0
-        let dlim = if dst.len() >= 16 { dst.len() - 16 } else { 0 }
-        let ti: u64 = 0
-        while ti < nt && pos <= dlim {
-            let tok = toks[ti]
-            if (tok & 0x8000_0000u32) == 0u32 {
-                let lc0 = lit_codes[(tok & 255u32).to_u64()]
-                let w0 = (lc0 & 31u32).to_u64()
-                if ti + 1 < nt {
-                    let tok1 = toks[ti + 1]
-                    if (tok1 & 0x8000_0000u32) == 0u32 {
-                        let lc1 = lit_codes[(tok1 & 255u32).to_u64()]
-                        let w1 = (lc1 & 31u32).to_u64()
-                        let v01 = (lc0 >> 5u32).to_u64() | ((lc1 >> 5u32).to_u64() << (w0 & 63))
-                        fast_put_slice(mut acc, mut nb, mut pos, mut dst, v01, w0 + w1)
-                        ti += 2
-                        continue
-                    }
-                }
-                fast_put_slice(mut acc, mut nb, mut pos, mut dst, (lc0 >> 5u32).to_u64(), w0)
-            } else {
-                let lm3 = ((tok >> 15u32) & 511u32).to_u64()
-                let len = lm3 + 3
-                let lcode = LEN_CODE[len].to_u64()
-                let lc = lit_codes[257 + lcode]
-                let lex = LEN_EXTRA[lcode].to_u64()
-                let lbits = (lc & 31u32).to_u64()
-                let lval = (lc >> 5u32).to_u64() | ((len - LEN_BASE[lcode].to_u64()) << (lbits & 63))
-                let back = (tok & 0x7fffu32).to_u64()
-                let dist = back + 1
-                let dcode = dist_sym(dist)
-                let dc = dist_codes[dcode]
-                let dex = DIST_EXTRA[dcode].to_u64()
-                let dbits = (dc & 31u32).to_u64()
-                let dval = (dc >> 5u32).to_u64() | ((dist - DIST_BASE[dcode].to_u64()) << (dbits & 63))
-                let lw = lbits + lex
-                let dw = dbits + dex
-                // Combined length + extra + distance + extra <= 15 + 5 + 15 + 13 = 48 bits, fits in one 64-bit put.
-                fast_put_slice(mut acc, mut nb, mut pos, mut dst, lval | (dval << (lw & 63)), lw + dw)
-            }
-            ti += 1
-        }
-        let eob = lit_codes[256]
-        if pos <= dlim {
-            fast_put_slice(mut acc, mut nb, mut pos, mut dst, (eob >> 5u32).to_u64(), (eob & 31u32).to_u64())
-        }
-        bw.acc = acc
-        bw.nb = nb
-        pos
-    })
+    spell_huff_tokens(mut bw, mut out, toks, nt, lit_codes, dist_codes, dyn_bits)
 }
 
 /// Compression preset for the parallel DEFLATE encoder.
