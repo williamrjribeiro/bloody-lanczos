@@ -703,6 +703,128 @@ priv fn vert_emit_row(
     }
 }
 
+/// Precomputed two-axis Lanczos3 resampling plan, shareable across worker threads.
+pub struct Plan {
+    iw: u64
+    ih: u64
+    ow: u64
+    oh: u64
+    need_h: bool
+    need_v: bool
+    opaque: bool
+    htaps: Taps
+    vtaps: Taps
+}
+
+/// Builds a shareable Lanczos3 plan for resizing `w x h` to `out_w x out_h`.
+pub fn Plan.new(w: u32, h: u32, out_w: u32, out_h: u32, opaque: bool) -> Plan
+    requires w > 0 && h > 0 && out_w > 0 && out_h > 0
+{
+    let iw = w.to_u64()
+    let ih = h.to_u64()
+    let ow = out_w.to_u64()
+    let oh = out_h.to_u64()
+    let need_h = iw != ow
+    let need_v = ih != oh
+    let htaps = lanczos3_taps(iw, ow)
+    let vtaps = if need_v { lanczos3_taps(ih, oh) } else { Taps { first: [], count: [], weights: [], pair_weights: [], pair_off: [], stride: 1 } }
+    Plan { iw, ih, ow, oh, need_h, need_v, opaque, htaps, vtaps }
+}
+
+/// Renders output rows `y0 .. y1` one row at a time into two L1-resident `ow * 4`-byte rolling
+/// buffers (`cur`, `prev`) and calls `on_row(oy, cur, above)` while `cur` is hot in L1 cache.
+/// When `y0 > 0`, row `y0 - 1` is rendered first so `above` is populated for `y0` (empty for `oy == 0`).
+pub fn Plan.render_rows_pairs(
+    plan: Plan, src: [u8], y0: u64, y1: u64, on_row: (u64, [u8], [u8]) -> (),
+) {
+    if y0 >= y1 || y1 > plan.oh { return }
+    let iw = plan.iw
+    let ih = plan.ih
+    let ow = plan.ow
+    let rstride = ow * 4
+    let pm_stride = iw * 4 + 4
+    let r_start = if y0 > 0 { y0 - 1 } else { 0 }
+    let prev = Vec.zeroed_u8(rstride)
+    let cur = Vec.zeroed_u8(rstride)
+    if !plan.need_v {
+        let row = Vec.filled(pm_stride, 0.0f32)
+        let line = Vec.filled(rstride, 0.0f32)
+        for oy in r_start..y1 {
+            if plan.need_h {
+                premultiply_row_simd(src, oy * iw * 4, iw, plan.opaque, mut row, 0)
+                filter_1row_f32x8(row, plan.htaps, mut line, 0)
+                unpremultiply_row_mode(line, ow, plan.opaque, mut cur, 0)
+            } else {
+                let s_at = oy * rstride
+                let _ = std.slice.copy_bytes(mut cur.view_of_mut(), src[s_at..s_at + rstride])
+            }
+            if oy >= y0 {
+                if oy > 0 {
+                    on_row(oy, cur.view_of(), prev.view_of())
+                } else {
+                    on_row(oy, cur.view_of(), prev.view_of()[0..0])
+                }
+            }
+            std.mem.swap(mut prev, mut cur)
+        }
+        return
+    }
+    let cap = plan.vtaps.stride + 3
+    let ring = Vec.filled(cap * rstride, 0.0f32)
+    let pm4 = Vec.filled(pm_stride * 4, 0.0f32)
+    let offs = Vec.filled(plan.vtaps.stride, 0u64)
+    let vw: [f32] = plan.vtaps.weights
+    let next = plan.vtaps.first[r_start]
+    for oy in r_start..y1 {
+        let first = plan.vtaps.first[oy]
+        let n = plan.vtaps.count[oy]
+        if next < first {
+            next = first
+        }
+        while next < first + n {
+            if plan.need_h && next + 4 <= ih && (next + 3) - first < cap {
+                premultiply_row_simd(src, next * iw * 4, iw, plan.opaque, mut pm4, 0)
+                premultiply_row_simd(src, (next + 1) * iw * 4, iw, plan.opaque, mut pm4, pm_stride)
+                premultiply_row_simd(src, (next + 2) * iw * 4, iw, plan.opaque, mut pm4, pm_stride * 2)
+                premultiply_row_simd(src, (next + 3) * iw * 4, iw, plan.opaque, mut pm4, pm_stride * 3)
+                let pv = pm4.view_of()
+                let o0 = (next % cap) * rstride
+                let o1 = ((next + 1) % cap) * rstride
+                let o2 = ((next + 2) % cap) * rstride
+                let o3 = ((next + 3) % cap) * rstride
+                filter_4rows_f32x8(
+                    pv[0..pm_stride], pv[pm_stride..pm_stride * 2],
+                    pv[pm_stride * 2..pm_stride * 3], pv[pm_stride * 3..pm_stride * 4],
+                    plan.htaps, mut ring, o0, o1, o2, o3,
+                )
+                next += 4
+            } else {
+                let at = (next % cap) * rstride
+                if plan.need_h {
+                    premultiply_row_simd(src, next * iw * 4, iw, plan.opaque, mut pm4, 0)
+                    filter_1row_f32x8(pm4.view_of()[0..pm_stride], plan.htaps, mut ring, at)
+                } else {
+                    premultiply_row_simd(src, next * iw * 4, iw, plan.opaque, mut ring, at)
+                }
+                next += 1
+            }
+        }
+        for j in 0..n {
+            offs[j] = ((first + j) % cap) * rstride
+        }
+        let cur_slice = cur.view_of_mut()
+        vert_emit_row(ring, offs, n, vw, oy * plan.vtaps.stride, ow, plan.opaque, mut cur_slice)
+        if oy >= y0 {
+            if oy > 0 {
+                on_row(oy, cur.view_of(), prev.view_of())
+            } else {
+                on_row(oy, cur.view_of(), prev.view_of()[0..0])
+            }
+        }
+        std.mem.swap(mut prev, mut cur)
+    }
+}
+
 /// Renders output rows `oy_start .. oy_end` into `band` (which holds `(oy_end - oy_start) * ow * 4`
 /// bytes) using a band-local ring buffer. Produces identical bytes to the single-band loop.
 priv fn resize_band_v(

@@ -39,14 +39,12 @@ pub fn convert(req: cli.Request) -> Timing needs { std.sys.Fs, std.tasks.Tasks }
     let t0 = std.perf.now_ns()
     let src = pngio.decode(bytes, info)?
     let t1 = std.perf.now_ns()
-    let opaque = ((info.color == 0 || info.color == 2) && !info.has_trns) || resample.opaque_fast(src.pixels)
-    let px = resample.resize_rgba_par(src.pixels, src.w, src.h, out_w.to_u32(), out_h.to_u32(), opaque)
-    let t2 = std.perf.now_ns()
-    let png = pngenc.encode_rgba_par(px, out_w.to_u32(), out_h.to_u32(), opaque, info.colour_chunks)?
+    let known_opaque = (info.color == 0 || info.color == 2) && !info.has_trns
+    let enc = pngenc.resize_and_encode_par(src.pixels, src.w, src.h, out_w.to_u32(), out_h.to_u32(), known_opaque, info.colour_chunks)?
     let t3 = std.perf.now_ns()
-    pngio.write(req.output, png)?
+    pngio.write(req.output, enc.png)?
     let t4 = std.perf.now_ns()
-    Timing { decode_ns: t1 - t0, resample_ns: t2 - t1, encode_ns: t3 - t2, write_ns: t4 - t3 }
+    Timing { decode_ns: t1 - t0, resample_ns: enc.resample_ns, encode_ns: enc.encode_ns, write_ns: t4 - t3 }
 }
 
 /// The message when the output was written but its path could not be printed.

@@ -77,3 +77,18 @@ test "encode_rgba_par round-trips RGB and RGBA and matches single-threaded outpu
     let dec_rgba = image.png_decode(rgba_mt, image.Caps.default(), .Libpng)?
     assert dec_rgba.w == 256 && dec_rgba.h == 200 && dec_rgba.pixels == rgba_px
 }
+
+test "fused resize_and_encode_par is byte-identical to 2-step resize + encode" {
+    let src = make_test_image(120, 90, 255)
+    let (fused_1t, fused_mt, two_step) = provide { std.tasks.PoolTasks } {
+        let px = blood_lanczos.resample.resize_rgba_par(src, 120, 90, 240, 180, true)
+        let two = encode_rgba_par(px, 240, 180, true, [])?
+        let fm = resize_and_encode_par(src, 120, 90, 240, 180, true, [])?.png
+        (fm.clone(), fm, two)
+    }
+    let f1 = provide { std.tasks.Tasks.Deterministic } {
+        resize_and_encode_par(src, 120, 90, 240, 180, true, [])?.png
+    }
+    assert fused_mt == two_step
+    assert f1 == fused_1t
+}
