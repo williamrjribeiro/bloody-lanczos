@@ -358,14 +358,6 @@ Binary: `/workspace/blood-lanczos/bin/blood_lanczos`
 | synthetic/syn_trailing_after_iend.png | 24x16 | ct2/8bit | -3 | 8x5 | 8x5 | ok |
 | synthetic/syn_trailing_after_iend.png | 24x16 | ct2/8bit | -4 | 6x4 | 6x4 | ok |
 | synthetic/syn_trailing_after_iend.png | 24x16 | ct2/8bit | -5 | 5x3 | 5x3 | ok |
-| big/syn_many_idat_8k.png | 4096x3072 | ct2/8bit | 2 | 8192x6144 | 8192x6144 | ok |
-| big/syn_many_idat_8k.png | 4096x3072 | ct2/8bit | 3 | 12288x9216 |  | refused (limit) |
-| big/syn_many_idat_8k.png | 4096x3072 | ct2/8bit | 4 | 16384x12288 |  | refused (limit) |
-| big/syn_many_idat_8k.png | 4096x3072 | ct2/8bit | 5 | 20480x15360 |  | refused (limit) |
-| big/syn_many_idat_8k.png | 4096x3072 | ct2/8bit | -2 | 2048x1536 | 2048x1536 | ok |
-| big/syn_many_idat_8k.png | 4096x3072 | ct2/8bit | -3 | 1365x1024 | 1365x1024 | ok |
-| big/syn_many_idat_8k.png | 4096x3072 | ct2/8bit | -4 | 1024x768 | 1024x768 | ok |
-| big/syn_many_idat_8k.png | 4096x3072 | ct2/8bit | -5 | 819x614 | 819x614 | ok |
 | real/diagram_sequence_dark.png | 1568x1434 | ct2/8bit | 2 | 3136x2868 | 3136x2868 | ok |
 | real/diagram_sequence_dark.png | 1568x1434 | ct2/8bit | 3 | 4704x4302 | 4704x4302 | ok |
 | real/diagram_sequence_dark.png | 1568x1434 | ct2/8bit | 4 | 6272x5736 | 6272x5736 | ok |
@@ -478,3 +470,11 @@ Binary: `/workspace/blood-lanczos/bin/blood_lanczos`
 | big/poster_mushroom_guide.png | 1240x1754 | ct2/8bit | -3 | 413x585 | 413x585 | ok |
 | big/poster_mushroom_guide.png | 1240x1754 | ct2/8bit | -4 | 310x439 | 310x439 | ok |
 | big/poster_mushroom_guide.png | 1240x1754 | ct2/8bit | -5 | 248x351 | 248x351 | ok |
+| big/syn_many_idat_8k.png | 4096x3072 | ct2/8bit | 2 | 8192x6144 | 8192x6144 | ok |
+| big/syn_many_idat_8k.png | 4096x3072 | ct2/8bit | 3 | 12288x9216 |  | refused (limit) |
+| big/syn_many_idat_8k.png | 4096x3072 | ct2/8bit | 4 | 16384x12288 |  | refused (limit) |
+| big/syn_many_idat_8k.png | 4096x3072 | ct2/8bit | 5 | 20480x15360 |  | refused (limit) |
+| big/syn_many_idat_8k.png | 4096x3072 | ct2/8bit | -2 | 2048x1536 | 2048x1536 | ok |
+| big/syn_many_idat_8k.png | 4096x3072 | ct2/8bit | -3 | 1365x1024 | 1365x1024 | ok |
+| big/syn_many_idat_8k.png | 4096x3072 | ct2/8bit | -4 | 1024x768 | 1024x768 | ok |
+| big/syn_many_idat_8k.png | 4096x3072 | ct2/8bit | -5 | 819x614 | 819x614 | ok |

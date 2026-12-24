@@ -36,6 +36,8 @@ refuses to load a package folder that contains one.
 | `src/bench.blood` | `blood bench` functions (decode / resample / encode separately, synthetic in-memory images) |
 | `scripts/` | Python harness: Pillow comparison, invalid inputs, benchmarks, exact model, test image generator |
 | `results/` | the committed reports (`results/opt/` holds the optimisation profile, techniques log, and before/after/Pillow tables) |
+| `OPTIMIZATIONS.md` | human-readable log of every speed technique tried in rounds 2 and 3, kept or undone, with results |
+| `results/opt2/changes.csv` | raw per-commit round-3 ledger data (one row per commit) |
 
 ## Reference implementation and licence
 
@@ -236,6 +238,8 @@ Two of these tests were deliberately broken to show they catch a kernel that is 
 - `ui_tab_picker x2`: decode `1.9 → 1.8 → 1.8`, resample `12.9 → 4.2 → 1.3`, encode `24.2 → 28.0 → 6.1`, wall `43.6 → 38.6 → 15.1` (**2.90×**).
 - `diagram_sequence_dark x4`: decode `9.8 → 7.5 → 7.5`, resample `258.2 → 81.3 → 14.5`, encode `367.5 → 177.9 → 31.9`, wall `647.3 → 282.1 → 70.6` (**9.16×**; peak RSS `245.4 → 37.5 MiB`, size **0.991×** old / **0.968×** Pillow).
 - `oversize_c4_components /2`: decode `66.1 → 48.7 → 45.8`, resample `155.9 → 53.9 → 12.1`, encode `44.4 → 17.1 → 4.5`, wall `271.5 → 128.1 → 71.3` (**3.81×**; peak RSS `85.8 → 65.8 MiB`, size **0.974×** Pillow).
+
+**Optimisation log:** every technique tried so far, kept or undone, with its measured effect, is in [`OPTIMIZATIONS.md`](OPTIMIZATIONS.md).
 
 **Techniques summary** (full public Blood codebase survey + catalogue of kept vs rejected experiments in `results/opt/techniques.md`):
 - **Helped:** SIMD `u8x16 -> f32x8` premultiply + opaque fast path; 256-bit `f32x8` paired-tap 4-row batched horizontal pass; fused vertical + unpremultiply with 6-tap kernel and 2-swizzle byte packing (`blood bench` 1080p ×2 single-threaded `61.4 → 25.7 ms`); `PoolTasks` multi-core parallelism + `par_map_dynamic(..., 1)` dynamic work-stealing (from `zaydiscold/gyrase`); parallel sync-flushed `Balanced` 4-byte hash-chain + O(1) 3-byte hash + lazy DEFLATE (`adler32_combine`); fused L1-hot 2-row + L2-hot ≤512 KiB chunk streaming; stride-sampled PNG row filtering; direct strided RGB8 PNG decode with 8-row mixed `Up`/`Paeth` AVX2 diagonal wavefront.
