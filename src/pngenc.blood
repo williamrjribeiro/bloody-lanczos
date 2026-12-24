@@ -734,10 +734,10 @@ priv fn deflate_chunk_chain_into(
     let lit_freq = [0u32; 286]
     let dist_freq = [0u32; 30]
 
-    let max_depth: u64 = 6
-    let max_lazy: u64 = 8
-    let nice_len: u64 = 64
-    let max_insert: u64 = 16
+    let max_depth: u64 = 3
+    let max_lazy: u64 = 5
+    let nice_len: u64 = 48
+    let max_insert: u64 = 12
 
     let at: u64 = 0
     let block_start: u64 = 0
