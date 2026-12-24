@@ -149,6 +149,12 @@ figure in brackets. Both are non-tiny sums against the effective parent unless n
 | 60 | PNG decode: generalized 8-row mixed Up/Average/Paeth AVX2 wavefront | 4 | undone (no measurable effect on 9-round confirm) | read -4.1% / -1.5% (9-rd oversize -1.5% / +1.0%) | save +2.5% / +0.1% | +1.4% / -1.2% | 470ebfc, reverted by 78ede98 |
 | 61 | PNG encode: raise max stripes 16 -> 32 (128 KiB target) | 4 | undone (1T wall +2.9% / rs +7.2% outweighs 8T wall -2.4%) | read -0.3% / -1.5% | save +2.7% / -3.0% (enc +2.3% / -4.9%) | +2.9% / -2.4% | 14b227a, reverted by 97c6f46 |
 | 62 | PNG decode: record IDAT spans in `pngio.scan` (skip 2nd chunk walk) | 4 | undone (no measurable effect) | read +1.4% / +1.4% | save +1.4% / +1.3% | +1.0% / -1.6% | 4fc0955, reverted by f1953bb |
+| 63 | DEFLATE: re-apply shallower Balanced search (`9391df5`) for 5-way comparison | 4 (amended) | undone (`Fast` default won 5-way) | read -3.0% / -3.5% (vs bal6) | save -9.3% / -4.7% (vs bal6) | -7.1% / -1.5% (vs bal6) | 9712d9e, reverted by bc8577e |
+| 64 | DEFLATE: re-apply `Fast` mode as default (`93653c5`) under amended size rule | 4 (amended) | kept (5-way winner; total +2.47%, worst >100 KiB +17.01%) | read -2.9% / -5.4% (vs bal6) | save -19.3% / -20.3% (vs bal6; -38.6% / -34.7% vs `8c58d80`) | -11.2% / -7.3% (vs bal6; -23.6% / -17.8% vs `8c58d80`) | 655622e |
+| 65 | PNG filter: re-apply fixed `Up` on non-scored RGB rows (`0019d4c`) on top of `Fast` | 4 (amended) | kept (total +6.31%, worst >100 KiB +15.98%) | read -2.0% / +4.6% | save -8.5% / -6.2% (enc -9.6% / -7.3%) | -5.6% / -0.7% | 787f0e4 |
+| 66 | PNG filter: fixed `Up` on all RGB rows after row 0 (`fpng` / `image-rs Fastest`) | 4 (amended) | kept (total +6.86%, worst >100 KiB +17.03%) | read +1.2% / -3.9% | save -2.1% / -2.0% (enc -2.4% / -2.1%) | -0.9% / -1.1% | 6f31d11 |
+| 67 | PNG decode: `ffpng`-style zero-residual copy-above fast path in `wave8_rgb_up_paeth` | 4 (amended) | kept (byte-identical) | read **-11.3% / -5.9%** | save +1.1% / -1.3% | -1.3% / +1.2% | 51a32ea |
+| 68 | DEFLATE: 2-byte end-of-match rejects + single `w4` load in `Fast` matcher | 4 (amended) | undone (slower) | read +0.3% / +0.4% | save +5.6% / +1.8% (enc +5.9% / +2.0%) | +2.7% / +0.1% | 5e78ec0, reverted by 5e11fe7 |
 
 Not listed as techniques: `1d7eca9` (benchmark harness script, no code change), the
 opaque alpha-lane correctness fix `aeac83d`, and the round-2 documentation commits
@@ -1151,3 +1157,143 @@ Extra multi-IDAT 4,610-chunk case (`syn_many_idat_8k.png -2`, 7 alternating roun
 | File-size rule (457 outputs vs `8c58d80`) | **PASS**: total `253,635,069 -> 256,451,839` (**+1.111%** <= +10%), worst any `syn_rgb8_trns x4` (`+46.43%`), worst >100 KiB `real/grey_chord_labels.png x5` (`279,889 -> 295,762`, **+5.67%** <= +10%), **0 files >100 KiB over +10%**. Secondary 13-case benchmark total: `14,628,438 -> 15,084,453` (`+3.12%`) |
 | Peak memory | Within `0.2–0.7 MiB` on benchmark images (`oversize -2` 1T `56.3 -> 56.9` / 8T `69.3 -> 70.1 MiB`); `-36 MiB` on `syn_many_idat_8k` |
 | `unsafe` / checksums / bounds / atomic write | **0 `unsafe`** in `src/`; all CRCs, Adler-32s, bounds checks, and `Fs.write_atomic` intact |
+
+### Round 4 Amendment (24 Dec 2026, William): per-file 10% limit dropped
+
+On 24 Dec 2026 William amended `PLAN.md`:
+- **Rule 2 (no single file > 100 KiB more than 10% larger than `8c58d80`) is DROPPED.**
+- **Rule 1 stays**: total bytes over all 457 test outputs must stay `<= 1.10x` `8c58d80`
+  (`<= +10%`), and decoded output pixels must remain 100% identical to `8c58d80`.
+- Growth of up to about **17%** on the worst single file > 100 KiB is accepted; any change
+  pushing a file > 100 KiB well past ~17% is rejected and reported.
+
+**Triage of earlier Round 4 reverts under the amended rule:**
+- **Re-applied & kept**: `#38` `Fast` mode as default (`93653c5` -> `655622e`, won the 5-way
+  comparison decisively on both 8T wall and 8T save; total `+2.47%`, worst >100 KiB `+17.01%`),
+  and `#42` fixed `Up` filter on non-scored RGB rows (`0019d4c` -> `787f0e4`, paired with
+  `Fast` for another `-8.5%` 1T / `-6.2%` 8T save while *reducing* worst >100 KiB from `+17.01%`
+  to `+15.98%`).
+- **Re-applied, compared, then reverted**: `#39` shallower `Balanced` search (`9391df5` ->
+  `9712d9e`, reverted by `bc8577e`) — tested in the 5-way alternating run and beaten by
+  `Fast` default on both 8T wall (`487.8` vs `517.9 ms`) and 8T save (`124.4` vs `148.7 ms`);
+  reverting `9712d9e` keeps optional `BLOOD_LANCZOS_COMPRESS=balanced` at the stronger `635a14b`
+  preset.
+- **Left rejected (not re-applied)**: every idea that had **no speed gain or was slower**
+  (`#37` static Huffman, `#41` repeat-offset probe, `#43` content-change block splitting,
+  `#44` 4-way inline-bucket `ht_matchfinder`, `#45`/`#52`/`#57` package inflaters, `#49`
+  parallel `crc32_combine`, `#50`/`#59` cheaper filter scoring, `#51` 24K blocks, `#53` skip
+  interior `htbl3`, `#56` LastPNG row-stride match hint, `#60` generalized Up/Avg/Paeth
+  wavefront, `#61` 32 stripes, `#62` IDAT spans in `scan`) or failed existing unit tests
+  (`#54`, `#55`).
+
+#### 5-way head-to-head alternating comparison (`results/opt3/exp27_compare_saving_defaults.csv`, 7 shuffled rounds)
+
+All five binaries timed in ONE alternating session (with `8c58d80` A/A pair):
+
+| Variant | 1T read (ms) | 1T save (ms) | 1T wall (ms) | 8T read (ms) | 8T save (ms) | 8T wall (ms) | 457-file total vs `8c58d80` | Worst >100 KiB |
+|---|---:|---:|---:|---:|---:|---:|---|---|
+| `8c58d80` (`baseA`) | 130.61 | 838.38 | 1481.04 | 135.96 | 190.45 | 593.71 | `+0.00%` | `+0.00%` |
+| `8c58d80` (`baseB` A/A) | 129.69 (-0.7%) | 814.20 (-2.9%) | 1447.97 (-2.2%) | 134.16 (-1.3%) | 186.18 (-2.2%) | 587.36 (-1.1%) | `+0.00%` | `+0.00%` |
+| `bal6` (`635a14b` + decode wins) | 125.59 (-3.8%) | 638.08 (-23.9%) | 1274.20 (-14.0%) | 107.51 (-20.9%) | 156.03 (-18.1%) | 525.97 (-11.4%) | `+1.11%` | `+5.67%` (`grey_chord_labels x5`) |
+| `shallow` (`9712d9e` / `9391df5`) | 121.83 (-6.7%) | 578.54 (-31.0%) | 1183.50 (-20.1%) | 103.73 (-23.7%) | 148.72 (-21.9%) | 517.87 (-12.8%) | `+2.41%` | `+13.92%` (`grey_chord_labels x5`) |
+| **`fast` (`655622e` / `93653c5`)** | **121.95 (-6.6%)** | **515.06 (-38.6%)** | **1131.68 (-23.6%)** | **101.75 (-25.2%)** | **124.35 (-34.7%)** | **487.78 (-17.8%)** | **`+2.47%`** | **`+17.01%`** (`grey_chord_labels x5`) |
+
+### 63. Re-apply shallower Balanced search (`9712d9e`, reverted by `bc8577e`) - undone, beaten by `Fast` default
+
+- **What it does**: re-applied `9391df5` (`depth=4, lazy=6, nice=32, insert=6`, no interior
+  `htbl3`) from kept state `158d724` for the 5-way head-to-head run above.
+- **Source**: own idea (re-apply of `#39`).
+- **Effect**: faster than `bal6` (8T save `-4.7%`, 8T wall `-1.5%`, 1T save `-9.3%`), but
+  clearly beaten by `Fast` default `655622e` (8T save `124.4` vs `148.7 ms`, 8T wall `487.8`
+  vs `517.9 ms`).
+- **Verdict**: undone (`bc8577e`) so `BLOOD_LANCZOS_COMPRESS=balanced` keeps `635a14b`.
+
+### 64. Re-apply `Fast` mode as default (`655622e`) - kept
+
+- **What it does**: re-applied `93653c5` (`src/main.blood`: default `CompressMode.Fast`;
+  `BLOOD_LANCZOS_COMPRESS=balanced` selects `Balanced`).
+- **Source**: existing `Fast` preset in `src/pngenc.blood`.
+- **Effect** (5-way run above): vs `8c58d80`, 1T save `-38.6%` / wall `-23.6%`, 8T save
+  **`-34.7%`** / wall **`-17.8%`**; vs `bal6`, 1T save `-19.3%` / wall `-11.2%`, 8T save
+  `-20.3%` / wall `-7.3%`.
+- **File size**: total `+2.472%` (`253,635,069 -> 259,905,021`), worst >100 KiB `+17.01%`
+  (`grey_chord_labels x5`), 0 pixel diffs, 1T==8T byte-identical.
+- **Verdict**: kept (decisive winner of the 5-way comparison, exceeds the 23–29% 8T save target).
+
+### 65. Re-apply fixed `Up` filter on non-scored RGB rows on top of `Fast` (`787f0e4`) - kept
+
+- **What it does**: re-applied `0019d4c` (fixed `Up` filter on the 7 of 8 non-scored RGB
+  rows) on top of `Fast` default (`bc8577e`).
+- **Source**: [fpng](https://github.com/richgel999/fpng) and [image-rs/png `Compression::Fastest`](https://github.com/image-rs/image-png).
+- **Effect** (9-round confirmation vs `bc8577e`, `results/opt3/exp28_fast_fixed_up_confirm9.csv`):
+  - 1T: read `-2.02%`, enc `481.30 -> 435.06` (`-9.61%`), wr `+11.43%`, **save `509.28 -> 466.24` (`-8.45%`)**, **wall `1147.98 -> 1083.44` (`-5.62%`)**.
+  - 8T: read `+4.61%`, enc `110.85 -> 102.82` (`-7.25%`), wr `-2.58%`, **save `141.44 -> 132.62` (`-6.24%`)**, wall `-0.68%` (`diagram x5` 8T save `-10%` / wall `-7%`).
+- **File size**: total `253,635,069 -> 269,647,621` (**`+6.313%`** `<= +10%`), worst any
+  `syn_greya16 x5` (`+123.35%`), **worst >100 KiB `real/ui_tab_picker.png x2` (`+15.98%`)**
+  — actually *lower* than `Fast` alone (`+17.01%`), because `Up` paired better with `Fast` on
+  `grey_chord_labels`! 13-case bytes `+4.14%`.
+- **Verdict**: kept.
+
+### 66. Fixed `Up` filter on all RGB rows after row 0 (`6f31d11`) - kept
+
+- **What it does**: removes the remaining 1-in-8 `filter_row_hint` scoring pass on opaque
+  RGB rows (`oy > 0`), applying fixed `Up` (filter 2) to every non-identical RGB row after
+  `try_same_row_tag` (row 0 still uses `filter_row_hint`).
+- **Source**: [fpng `fpng.cpp`](https://github.com/richgel999/fpng/blob/master/src/fpng.cpp) and [image-rs/png `Compression::Fastest`](https://github.com/image-rs/image-png).
+- **Effect** (9 rounds vs `787f0e4`, `results/opt3/exp29_fast_all_up.csv`):
+  - 1T: read `+1.24%`, enc `436.59 -> 426.35` (`-2.35%`), save `467.95 -> 458.14` (`-2.10%`), wall `-0.92%`.
+  - 8T: read `-3.86%`, enc `100.28 -> 98.15` (`-2.12%`), save `131.86 -> 129.28` (`-1.95%`), wall `-1.06%`.
+- **File size**: total `253,635,069 -> 271,031,215` (**`+6.859%`** `<= +10%`), worst any
+  `syn_greya16 x5` (`+123.35%`), worst >100 KiB `real/ui_tab_picker.png x2` (**`+17.03%`**
+  `<= ~17%`), 13-case bytes `+0.18%` over parent.
+- **Verdict**: kept (consistent gain on both 1T and 8T beyond idle A/A noise, simpler code).
+
+### 67. `ffpng`-style zero-residual copy-above fast path in `wave8_rgb_up_paeth` (`51a32ea`) - kept
+
+- **What it does**: in `wave8_rgb_up_paeth`, checks whether all 96 residual bytes of the
+  8-row x 4-pixel tile are `0` AND `cur == diag` (`left == upper_left`). When true, both
+  `Up` and `Paeth` evaluate identically to `up` for all 4 diagonal steps (`da = dc = |b-a|`,
+  `db = 0`), skipping the input `transpose_4x4` and all four `paeth32` + `select` calls
+  (hits **94.4%** of tiles on `oversize_c4_components` and **92.7%** on `diagram_sequence_dark`).
+  Also routes pure-Paeth 8-row groups (`up_mask == 0`) through `wave8_rgb_up_paeth`.
+- **Source**: [ffpng `ffpng.h`](https://github.com/vtlmks/ffpng/blob/master/ffpng.h) (zero-residual copy-above) + own diagonal wavefront adaptation.
+- **Effect** (9 rounds vs `6f31d11`, `results/opt3/exp30_wave8_zero_res.csv`):
+  - 1T: **read `133.28 -> 118.19` (`-11.32%`)**, save `+1.07%`, wall `-1.28%`.
+  - 8T: **read `110.82 -> 104.23` (`-5.94%`)**, save `-1.28%`, wall `+1.16%`.
+  - Every non-tiny case improved on 1T decode: `oversize -5` `-16%` 1T / `-12%` 8T, `oversize -2` `-8%` 1T / `-3%` 8T, `diagram` `-6%` to `-16%` 1T, `ui -2` `-21%` 1T.
+- **File size**: unchanged (457/457 byte-identical to parent, 0 pixel diffs, 0 extra RSS).
+- **Verdict**: kept (major decode speedup on both 1T and 8T with zero downside).
+
+### 68. 2-byte end-of-match rejects + single `w4` load in `Fast` matcher (`5e78ec0`, reverted by `5e11fe7`) - undone, slower
+
+- **What it does**: loads `w4` once per position in `deflate_chunk_into` and adds 2-byte
+  end-of-match compares before `load_u32_le(cand) == w4` on `p1` and the 1-step lazy probe.
+- **Source**: own idea.
+- **Effect** (9 rounds vs `51a32ea`, `results/opt3/exp31_fast_end_reject.csv`):
+  - 1T: enc `415.15 -> 439.58` (`+5.88%`), save `+5.61%`, wall `+2.70%`.
+  - 8T: enc `89.98 -> 91.78` (`+2.00%`), save `+1.76%`, wall `+0.11%`.
+- **File size**: unchanged (byte-identical).
+- **Verdict**: undone (`load_u32_le(cand) == w4` already rejected hash collisions cheaper than an extra memory load at `cand + best_len`).
+
+### Final Round 4 result after amendment (`5e11fe7` vs `8c58d80`, 9 alternating rounds with A/A pair)
+
+Kept speed commits on `opt-io` (8 total, 7 active on default path + `635a14b` on optional `BLOOD_LANCZOS_COMPRESS=balanced`): `635a14b`, `d5bff7e`, `7692f24`, `82bcd47`, `655622e`, `787f0e4`, `6f31d11`, `51a32ea`. Raw data: `results/opt3/final_amended_vs_8c58d80.csv`.
+
+| Stage (11 non-tiny cases sum, ms) | 1T `8c58d80` (`baseA` / `baseB` A/A) | 1T final | 1T change | 8T `8c58d80` (`baseA` / `baseB` A/A) | 8T final | 8T change |
+|---|---|---|---|---|---|---|
+| Read (`decode_ms`) | 142.38 / 142.60 (+0.2%) | **121.71** | **-14.52%** | 143.60 / 149.90 (+4.4%) | **111.02** | **-22.69%** |
+| Scale (`resample_ms`, untouched) | 329.06 / 340.54 (+3.5%) | 319.59 | -2.88% | 71.98 / 70.58 (-2.0%) | 67.83 | -5.77% |
+| Encode (`encode_ms`) | 818.03 / 845.47 (+3.4%) | **445.49** | **-45.54%** | 170.78 / 169.97 (-0.5%) | **102.16** | **-40.18%** |
+| Write (`write_ms`) | 29.63 / 28.48 (-3.9%) | 29.61 | -0.07% | 26.82 / 26.50 (-1.2%) | 31.68 | +18.08% |
+| Save (`encode_ms + write_ms`) | 847.65 / 873.96 (+3.1%) | **475.10** | **-43.95%** | 197.61 / 196.47 (-0.6%) | **133.83** | **-32.27%** |
+| **Whole command (`wall_ms`)** | **1530.79 / 1583.08 (+3.4%)** | **1125.94** | **-26.45%** | **640.79 / 653.21 (+1.9%)** | **529.70** | **-17.34%** |
+
+**Final correctness & amended file-size check (`5e11fe7`):**
+- `blood check`, `blood lint`, `blood test`: **70 / 70** pass; 0 lint findings in `src/`.
+- 472 size cases: **457 ok, 15 refused as expected, 0 failed**.
+- Decoded pixels vs `8c58d80` (all 457 outputs, `ulimit -v 4000000`): **0 / 457 pixel diffs** (`src/resample.blood` untouched; 270 / 457 byte-identical).
+- 1T vs 8T across all 457 outputs: **457 / 457 byte-identical**.
+- Pillow comparison (`ulimit -v 4000000`): **427 pass, 30 fail** — exact same 30 known misses as `8c58d80` (worst max 3, worst mean 0.7750).
+- Bad inputs (`scripts/invalid_inputs.sh`): **38 cases, 0 failed**.
+- Amended file-size rule (457 outputs vs `8c58d80`): **PASS** — total `253,635,069 -> 271,031,215` (**`+6.859%`** `<= +10%`), worst any `synthetic/syn_greya16.png x5` (`6,342 -> 14,165`, `+123.35%`), worst >100 KiB `real/ui_tab_picker.png x2` (`486,547 -> 569,409`, **`+17.03%`** `<= ~17%`). Secondary 13-case benchmark set: `14,628,438 -> 16,568,449` (`+13.26%`).
+- `unsafe`: **0** in `src/`; checksums, bounds checks, and atomic write intact. Peak RSS within `0.2–0.7 MiB` on benchmark images (`-36 MiB` on `syn_many_idat_8k`).
