@@ -3,7 +3,9 @@
 ///
 /// Images: a 1920x1080 opaque photo-like picture (smooth gradients, a few hard edges, noise)
 /// and a 512x512 one with soft and fully transparent regions, so the alpha paths run too.
-/// Building the inputs happens before `b.step()` and is not timed.
+/// Building the inputs happens before `b.step()` and is not timed. Each bench returns a digest of
+/// its last result (independent of the iteration count), so `blood bench --compare` also checks
+/// that two builds produce the same output.
 namespace blood_lanczos.bench
 
 /// A deterministic photo-like straight-alpha RGBA8 image, `w` x `h`. With `alpha` set, the
@@ -58,11 +60,19 @@ priv fn icon() -> image.Image {
     photo(512, 512, true)
 }
 
-/// A cheap checksum of a pixel buffer, so the work cannot be dropped.
+/// A cheap checksum of a pixel buffer (its length, every 61st byte and the last one, mixed
+/// FNV-1a style), so the work cannot be dropped and two builds' outputs can be compared.
+@overflow(wrap)
 priv fn digest(px: [u8]) -> u64 {
     let n = px.len()
-    if n == 0 { return 0 }
-    n + px[0].to_u64() + px[n / 2].to_u64() + px[n - 1].to_u64()
+    let h: u64 = 0xcbf2_9ce4_8422_2325 ^ n
+    let i: u64 = 0
+    while i < n {
+        h = (h ^ px[i].to_u64()) * 0x0000_0100_0000_01b3
+        i += 61
+    }
+    if n > 0 { h = (h ^ px[n - 1].to_u64()) * 0x0000_0100_0000_01b3 }
+    h
 }
 
 /// Resizes `img` to `ow` x `oh` once per step.
@@ -71,7 +81,7 @@ priv fn run_resize(mut b: std.perf.Bencher, img: image.Image, ow: u32, oh: u32) 
     let acc: u64 = 0
     while b.step() {
         let out = blood_lanczos.resample.resize_rgba(img.pixels, img.w, img.h, ow, oh)
-        acc = acc.wrapping_add(digest(out))
+        acc = digest(out)
     }
     acc
 }
@@ -82,7 +92,7 @@ priv fn run_encode(mut b: std.perf.Bencher, img: image.Image) -> u64 {
     let acc: u64 = 0
     while b.step() {
         let png = image.png_encode(img) ?? []
-        acc = acc.wrapping_add(png.len())
+        acc = png.len()
     }
     acc
 }
@@ -96,7 +106,7 @@ priv fn run_decode(mut b: std.perf.Bencher, png: [u8]) -> u64 {
             .Ok(img) => digest(img.pixels),
             .Err(_) => 0,
         }
-        acc = acc.wrapping_add(n)
+        acc = n
     }
     acc
 }
