@@ -2,10 +2,10 @@
 
 Differences in 8-bit premultiplied space; straight_* = straight RGB on pixels opaque in both (not gated).
 
-- 412 comparisons, 23 FAILED (gate: max<=3, mean<=0.5, pct_gt1<=1.0)
+- 457 comparisons, 30 FAILED (gate: max<=3, mean<=0.5, pct_gt1<=1.0)
 - Worst max abs diff: 3 (synthetic/syn_greya16.png, factor 4)
-- Worst mean abs diff: 0.6231 (synthetic/syn_checker_255.png, factor -5)
-- Worst % values > 1: 5.5556 (real/icon_idle16_palette.png, factor -5)
+- Worst mean abs diff: 0.7750 (synthetic/syn_grey2_trns.png, factor -5)
+- Worst % values > 1: 7.5000 (synthetic/syn_grey2_trns.png, factor -5)
 
 | image | factor | max | mean | pct_gt1 | straight_max | straight_mean | result |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -73,6 +73,14 @@ Differences in 8-bit premultiplied space; straight_* = straight RGB on pixels op
 | synthetic/syn_grey16.png | -3 | 1 | 0.0554 | 0.0000 | 1 | 0.0739 | pass |
 | synthetic/syn_grey16.png | -4 | 1 | 0.0938 | 0.0000 | 1 | 0.1250 | pass |
 | synthetic/syn_grey16.png | -5 | 1 | 0.2250 | 0.0000 | 1 | 0.3000 | pass |
+| synthetic/syn_grey16_trns.png | 2 | 2 | 0.2262 | 0.6836 | 1 | 0.2267 | pass |
+| synthetic/syn_grey16_trns.png | 3 | 1 | 0.1053 | 0.0000 | 1 | 0.0862 | pass |
+| synthetic/syn_grey16_trns.png | 4 | 2 | 0.2289 | 0.4395 | 1 | 0.2323 | pass |
+| synthetic/syn_grey16_trns.png | 5 | 2 | 0.1657 | 0.5156 | 1 | 0.1157 | pass |
+| synthetic/syn_grey16_trns.png | -2 | 1 | 0.2708 | 0.0000 | 1 | 0.0833 | pass |
+| synthetic/syn_grey16_trns.png | -3 | 1 | 0.4167 | 0.0000 | 1 | 0.1667 | pass |
+| synthetic/syn_grey16_trns.png | -4 | 1 | 0.0625 | 0.0000 | 0 | 0.0000 | pass |
+| synthetic/syn_grey16_trns.png | -5 | 1 | 0.2500 | 0.0000 | 0 | 0.0000 | pass |
 | synthetic/syn_grey2.png | 2 | 1 | 0.0730 | 0.0000 | 1 | 0.0973 | pass |
 | synthetic/syn_grey2.png | 3 | 1 | 0.0279 | 0.0000 | 1 | 0.0372 | pass |
 | synthetic/syn_grey2.png | 4 | 1 | 0.0740 | 0.0000 | 1 | 0.0987 | pass |
@@ -81,6 +89,14 @@ Differences in 8-bit premultiplied space; straight_* = straight RGB on pixels op
 | synthetic/syn_grey2.png | -3 | 1 | 0.1404 | 0.0000 | 1 | 0.1872 | pass |
 | synthetic/syn_grey2.png | -4 | 1 | 0.0938 | 0.0000 | 1 | 0.1250 | pass |
 | synthetic/syn_grey2.png | -5 | 1 | 0.0875 | 0.0000 | 1 | 0.1167 | pass |
+| synthetic/syn_grey2_trns.png | 2 | 2 | 0.1973 | 0.1953 | 1 | 0.1185 | pass |
+| synthetic/syn_grey2_trns.png | 3 | 2 | 0.1398 | 0.5208 | 1 | 0.0483 | pass |
+| synthetic/syn_grey2_trns.png | 4 | 2 | 0.2131 | 0.5859 | 1 | 0.1593 | pass |
+| synthetic/syn_grey2_trns.png | 5 | 2 | 0.1680 | 0.5156 | 1 | 0.0697 | pass |
+| synthetic/syn_grey2_trns.png | -2 | 2 | 0.3542 | 6.2500 | 1 | 0.0833 | FAIL |
+| synthetic/syn_grey2_trns.png | -3 | 2 | 0.4688 | 6.2500 | 1 | 0.5000 | FAIL |
+| synthetic/syn_grey2_trns.png | -4 | 1 | 0.5833 | 0.0000 | n/a | n/a | FAIL |
+| synthetic/syn_grey2_trns.png | -5 | 2 | 0.7750 | 7.5000 | n/a | n/a | FAIL |
 | synthetic/syn_grey4.png | 2 | 1 | 0.1031 | 0.0000 | 1 | 0.1374 | pass |
 | synthetic/syn_grey4.png | 3 | 1 | 0.0404 | 0.0000 | 1 | 0.0539 | pass |
 | synthetic/syn_grey4.png | 4 | 1 | 0.0946 | 0.0000 | 1 | 0.1261 | pass |
@@ -89,6 +105,14 @@ Differences in 8-bit premultiplied space; straight_* = straight RGB on pixels op
 | synthetic/syn_grey4.png | -3 | 1 | 0.1083 | 0.0000 | 1 | 0.1444 | pass |
 | synthetic/syn_grey4.png | -4 | 1 | 0.0721 | 0.0000 | 1 | 0.0962 | pass |
 | synthetic/syn_grey4.png | -5 | 1 | 0.0750 | 0.0000 | 1 | 0.1000 | pass |
+| synthetic/syn_grey4_trns.png | 2 | 2 | 0.2044 | 0.2930 | 1 | 0.2186 | pass |
+| synthetic/syn_grey4_trns.png | 3 | 2 | 0.1539 | 0.2604 | 1 | 0.1621 | pass |
+| synthetic/syn_grey4_trns.png | 4 | 2 | 0.2872 | 0.1953 | 1 | 0.3850 | pass |
+| synthetic/syn_grey4_trns.png | 5 | 2 | 0.1894 | 0.4219 | 1 | 0.2052 | pass |
+| synthetic/syn_grey4_trns.png | -2 | 1 | 0.2865 | 0.0000 | 1 | 0.2963 | pass |
+| synthetic/syn_grey4_trns.png | -3 | 1 | 0.2708 | 0.0000 | 1 | 0.2222 | pass |
+| synthetic/syn_grey4_trns.png | -4 | 2 | 0.5208 | 6.2500 | 0 | 0.0000 | FAIL |
+| synthetic/syn_grey4_trns.png | -5 | 1 | 0.1750 | 0.0000 | 0 | 0.0000 | pass |
 | synthetic/syn_grey8.png | 2 | 1 | 0.1075 | 0.0000 | 1 | 0.1434 | pass |
 | synthetic/syn_grey8.png | 3 | 1 | 0.0474 | 0.0000 | 1 | 0.0632 | pass |
 | synthetic/syn_grey8.png | 4 | 1 | 0.1106 | 0.0000 | 1 | 0.1474 | pass |
@@ -209,6 +233,14 @@ Differences in 8-bit premultiplied space; straight_* = straight RGB on pixels op
 | synthetic/syn_rgb16.png | -3 | 1 | 0.0625 | 0.0000 | 1 | 0.0833 | pass |
 | synthetic/syn_rgb16.png | -4 | 1 | 0.0833 | 0.0000 | 1 | 0.1111 | pass |
 | synthetic/syn_rgb16.png | -5 | 1 | 0.1458 | 0.0000 | 1 | 0.1944 | pass |
+| synthetic/syn_rgb16_trns.png | 2 | 2 | 0.1979 | 0.2279 | 1 | 0.1807 | pass |
+| synthetic/syn_rgb16_trns.png | 3 | 2 | 0.1314 | 0.2170 | 1 | 0.0624 | pass |
+| synthetic/syn_rgb16_trns.png | 4 | 2 | 0.2209 | 0.8057 | 1 | 0.1616 | pass |
+| synthetic/syn_rgb16_trns.png | 5 | 2 | 0.1549 | 0.4688 | 1 | 0.0814 | pass |
+| synthetic/syn_rgb16_trns.png | -2 | 2 | 0.3333 | 1.0417 | 1 | 0.3000 | FAIL |
+| synthetic/syn_rgb16_trns.png | -3 | 1 | 0.2188 | 0.0000 | 1 | 0.2381 | pass |
+| synthetic/syn_rgb16_trns.png | -4 | 2 | 0.2917 | 4.1667 | 0 | 0.0000 | FAIL |
+| synthetic/syn_rgb16_trns.png | -5 | 1 | 0.2250 | 0.0000 | n/a | n/a | pass |
 | synthetic/syn_rgb8.png | 2 | 1 | 0.0047 | 0.0000 | 1 | 0.0063 | pass |
 | synthetic/syn_rgb8.png | 3 | 1 | 0.0020 | 0.0000 | 1 | 0.0027 | pass |
 | synthetic/syn_rgb8.png | 4 | 1 | 0.0506 | 0.0000 | 1 | 0.0675 | pass |
@@ -313,6 +345,19 @@ Differences in 8-bit premultiplied space; straight_* = straight RGB on pixels op
 | synthetic/syn_size_7x1.png | -3 | 0 | 0.0000 | 0.0000 | 0 | 0.0000 | pass |
 | synthetic/syn_size_7x1.png | -4 | 0 | 0.0000 | 0.0000 | 0 | 0.0000 | pass |
 | synthetic/syn_size_7x1.png | -5 | 0 | 0.0000 | 0.0000 | 0 | 0.0000 | pass |
+| synthetic/syn_trailing_after_iend.png | 2 | 1 | 0.0085 | 0.0000 | 1 | 0.0113 | pass |
+| synthetic/syn_trailing_after_iend.png | 3 | 1 | 0.0035 | 0.0000 | 1 | 0.0046 | pass |
+| synthetic/syn_trailing_after_iend.png | 4 | 1 | 0.0447 | 0.0000 | 1 | 0.0596 | pass |
+| synthetic/syn_trailing_after_iend.png | 5 | 1 | 0.0256 | 0.0000 | 1 | 0.0341 | pass |
+| synthetic/syn_trailing_after_iend.png | -2 | 1 | 0.0703 | 0.0000 | 1 | 0.0938 | pass |
+| synthetic/syn_trailing_after_iend.png | -3 | 1 | 0.0312 | 0.0000 | 1 | 0.0417 | pass |
+| synthetic/syn_trailing_after_iend.png | -4 | 1 | 0.0417 | 0.0000 | 1 | 0.0556 | pass |
+| synthetic/syn_trailing_after_iend.png | -5 | 0 | 0.0000 | 0.0000 | 0 | 0.0000 | pass |
+| big/syn_many_idat_8k.png | 2 | 1 | 0.1661 | 0.0000 | 1 | 0.2215 | pass |
+| big/syn_many_idat_8k.png | -2 | 1 | 0.1179 | 0.0000 | 1 | 0.1572 | pass |
+| big/syn_many_idat_8k.png | -3 | 1 | 0.0955 | 0.0000 | 1 | 0.1273 | pass |
+| big/syn_many_idat_8k.png | -4 | 1 | 0.0823 | 0.0000 | 1 | 0.1097 | pass |
+| big/syn_many_idat_8k.png | -5 | 1 | 0.0734 | 0.0000 | 1 | 0.0978 | pass |
 | real/diagram_sequence_dark.png | 2 | 1 | 0.0094 | 0.0000 | 1 | 0.0126 | pass |
 | real/diagram_sequence_dark.png | 3 | 1 | 0.0041 | 0.0000 | 1 | 0.0055 | pass |
 | real/diagram_sequence_dark.png | 4 | 1 | 0.0092 | 0.0000 | 1 | 0.0123 | pass |

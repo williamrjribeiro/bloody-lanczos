@@ -2,7 +2,7 @@
 
 Binary: `/workspace/blood-lanczos/bin/blood_lanczos`
 
-424 cases: 412 ok, 12 refused as expected, 0 FAILED
+472 cases: 457 ok, 15 refused as expected, 0 FAILED
 
 | image | WxH | mode | factor | expected | got | status |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -78,6 +78,14 @@ Binary: `/workspace/blood-lanczos/bin/blood_lanczos`
 | synthetic/syn_grey16.png | 48x32 | ct0/16bit | -3 | 16x11 | 16x11 | ok |
 | synthetic/syn_grey16.png | 48x32 | ct0/16bit | -4 | 12x8 | 12x8 | ok |
 | synthetic/syn_grey16.png | 48x32 | ct0/16bit | -5 | 10x6 | 10x6 | ok |
+| synthetic/syn_grey16_trns.png | 24x8 | ct0/16bit/trns | 2 | 48x16 | 48x16 | ok |
+| synthetic/syn_grey16_trns.png | 24x8 | ct0/16bit/trns | 3 | 72x24 | 72x24 | ok |
+| synthetic/syn_grey16_trns.png | 24x8 | ct0/16bit/trns | 4 | 96x32 | 96x32 | ok |
+| synthetic/syn_grey16_trns.png | 24x8 | ct0/16bit/trns | 5 | 120x40 | 120x40 | ok |
+| synthetic/syn_grey16_trns.png | 24x8 | ct0/16bit/trns | -2 | 12x4 | 12x4 | ok |
+| synthetic/syn_grey16_trns.png | 24x8 | ct0/16bit/trns | -3 | 8x3 | 8x3 | ok |
+| synthetic/syn_grey16_trns.png | 24x8 | ct0/16bit/trns | -4 | 6x2 | 6x2 | ok |
+| synthetic/syn_grey16_trns.png | 24x8 | ct0/16bit/trns | -5 | 5x2 | 5x2 | ok |
 | synthetic/syn_grey2.png | 51x32 | ct0/2bit | 2 | 102x64 | 102x64 | ok |
 | synthetic/syn_grey2.png | 51x32 | ct0/2bit | 3 | 153x96 | 153x96 | ok |
 | synthetic/syn_grey2.png | 51x32 | ct0/2bit | 4 | 204x128 | 204x128 | ok |
@@ -86,6 +94,14 @@ Binary: `/workspace/blood-lanczos/bin/blood_lanczos`
 | synthetic/syn_grey2.png | 51x32 | ct0/2bit | -3 | 17x11 | 17x11 | ok |
 | synthetic/syn_grey2.png | 51x32 | ct0/2bit | -4 | 13x8 | 13x8 | ok |
 | synthetic/syn_grey2.png | 51x32 | ct0/2bit | -5 | 10x6 | 10x6 | ok |
+| synthetic/syn_grey2_trns.png | 24x8 | ct0/2bit/trns | 2 | 48x16 | 48x16 | ok |
+| synthetic/syn_grey2_trns.png | 24x8 | ct0/2bit/trns | 3 | 72x24 | 72x24 | ok |
+| synthetic/syn_grey2_trns.png | 24x8 | ct0/2bit/trns | 4 | 96x32 | 96x32 | ok |
+| synthetic/syn_grey2_trns.png | 24x8 | ct0/2bit/trns | 5 | 120x40 | 120x40 | ok |
+| synthetic/syn_grey2_trns.png | 24x8 | ct0/2bit/trns | -2 | 12x4 | 12x4 | ok |
+| synthetic/syn_grey2_trns.png | 24x8 | ct0/2bit/trns | -3 | 8x3 | 8x3 | ok |
+| synthetic/syn_grey2_trns.png | 24x8 | ct0/2bit/trns | -4 | 6x2 | 6x2 | ok |
+| synthetic/syn_grey2_trns.png | 24x8 | ct0/2bit/trns | -5 | 5x2 | 5x2 | ok |
 | synthetic/syn_grey4.png | 51x32 | ct0/4bit | 2 | 102x64 | 102x64 | ok |
 | synthetic/syn_grey4.png | 51x32 | ct0/4bit | 3 | 153x96 | 153x96 | ok |
 | synthetic/syn_grey4.png | 51x32 | ct0/4bit | 4 | 204x128 | 204x128 | ok |
@@ -94,6 +110,14 @@ Binary: `/workspace/blood-lanczos/bin/blood_lanczos`
 | synthetic/syn_grey4.png | 51x32 | ct0/4bit | -3 | 17x11 | 17x11 | ok |
 | synthetic/syn_grey4.png | 51x32 | ct0/4bit | -4 | 13x8 | 13x8 | ok |
 | synthetic/syn_grey4.png | 51x32 | ct0/4bit | -5 | 10x6 | 10x6 | ok |
+| synthetic/syn_grey4_trns.png | 24x8 | ct0/4bit/trns | 2 | 48x16 | 48x16 | ok |
+| synthetic/syn_grey4_trns.png | 24x8 | ct0/4bit/trns | 3 | 72x24 | 72x24 | ok |
+| synthetic/syn_grey4_trns.png | 24x8 | ct0/4bit/trns | 4 | 96x32 | 96x32 | ok |
+| synthetic/syn_grey4_trns.png | 24x8 | ct0/4bit/trns | 5 | 120x40 | 120x40 | ok |
+| synthetic/syn_grey4_trns.png | 24x8 | ct0/4bit/trns | -2 | 12x4 | 12x4 | ok |
+| synthetic/syn_grey4_trns.png | 24x8 | ct0/4bit/trns | -3 | 8x3 | 8x3 | ok |
+| synthetic/syn_grey4_trns.png | 24x8 | ct0/4bit/trns | -4 | 6x2 | 6x2 | ok |
+| synthetic/syn_grey4_trns.png | 24x8 | ct0/4bit/trns | -5 | 5x2 | 5x2 | ok |
 | synthetic/syn_grey8.png | 51x32 | ct0/8bit | 2 | 102x64 | 102x64 | ok |
 | synthetic/syn_grey8.png | 51x32 | ct0/8bit | 3 | 153x96 | 153x96 | ok |
 | synthetic/syn_grey8.png | 51x32 | ct0/8bit | 4 | 204x128 | 204x128 | ok |
@@ -214,6 +238,14 @@ Binary: `/workspace/blood-lanczos/bin/blood_lanczos`
 | synthetic/syn_rgb16.png | 48x32 | ct2/16bit | -3 | 16x11 | 16x11 | ok |
 | synthetic/syn_rgb16.png | 48x32 | ct2/16bit | -4 | 12x8 | 12x8 | ok |
 | synthetic/syn_rgb16.png | 48x32 | ct2/16bit | -5 | 10x6 | 10x6 | ok |
+| synthetic/syn_rgb16_trns.png | 24x8 | ct2/16bit/trns | 2 | 48x16 | 48x16 | ok |
+| synthetic/syn_rgb16_trns.png | 24x8 | ct2/16bit/trns | 3 | 72x24 | 72x24 | ok |
+| synthetic/syn_rgb16_trns.png | 24x8 | ct2/16bit/trns | 4 | 96x32 | 96x32 | ok |
+| synthetic/syn_rgb16_trns.png | 24x8 | ct2/16bit/trns | 5 | 120x40 | 120x40 | ok |
+| synthetic/syn_rgb16_trns.png | 24x8 | ct2/16bit/trns | -2 | 12x4 | 12x4 | ok |
+| synthetic/syn_rgb16_trns.png | 24x8 | ct2/16bit/trns | -3 | 8x3 | 8x3 | ok |
+| synthetic/syn_rgb16_trns.png | 24x8 | ct2/16bit/trns | -4 | 6x2 | 6x2 | ok |
+| synthetic/syn_rgb16_trns.png | 24x8 | ct2/16bit/trns | -5 | 5x2 | 5x2 | ok |
 | synthetic/syn_rgb8.png | 48x32 | ct2/8bit | 2 | 96x64 | 96x64 | ok |
 | synthetic/syn_rgb8.png | 48x32 | ct2/8bit | 3 | 144x96 | 144x96 | ok |
 | synthetic/syn_rgb8.png | 48x32 | ct2/8bit | 4 | 192x128 | 192x128 | ok |
@@ -318,6 +350,22 @@ Binary: `/workspace/blood-lanczos/bin/blood_lanczos`
 | synthetic/syn_size_7x1.png | 7x1 | ct2/8bit | -3 | 2x1 | 2x1 | ok |
 | synthetic/syn_size_7x1.png | 7x1 | ct2/8bit | -4 | 2x1 | 2x1 | ok |
 | synthetic/syn_size_7x1.png | 7x1 | ct2/8bit | -5 | 1x1 | 1x1 | ok |
+| synthetic/syn_trailing_after_iend.png | 24x16 | ct2/8bit | 2 | 48x32 | 48x32 | ok |
+| synthetic/syn_trailing_after_iend.png | 24x16 | ct2/8bit | 3 | 72x48 | 72x48 | ok |
+| synthetic/syn_trailing_after_iend.png | 24x16 | ct2/8bit | 4 | 96x64 | 96x64 | ok |
+| synthetic/syn_trailing_after_iend.png | 24x16 | ct2/8bit | 5 | 120x80 | 120x80 | ok |
+| synthetic/syn_trailing_after_iend.png | 24x16 | ct2/8bit | -2 | 12x8 | 12x8 | ok |
+| synthetic/syn_trailing_after_iend.png | 24x16 | ct2/8bit | -3 | 8x5 | 8x5 | ok |
+| synthetic/syn_trailing_after_iend.png | 24x16 | ct2/8bit | -4 | 6x4 | 6x4 | ok |
+| synthetic/syn_trailing_after_iend.png | 24x16 | ct2/8bit | -5 | 5x3 | 5x3 | ok |
+| big/syn_many_idat_8k.png | 4096x3072 | ct2/8bit | 2 | 8192x6144 | 8192x6144 | ok |
+| big/syn_many_idat_8k.png | 4096x3072 | ct2/8bit | 3 | 12288x9216 |  | refused (limit) |
+| big/syn_many_idat_8k.png | 4096x3072 | ct2/8bit | 4 | 16384x12288 |  | refused (limit) |
+| big/syn_many_idat_8k.png | 4096x3072 | ct2/8bit | 5 | 20480x15360 |  | refused (limit) |
+| big/syn_many_idat_8k.png | 4096x3072 | ct2/8bit | -2 | 2048x1536 | 2048x1536 | ok |
+| big/syn_many_idat_8k.png | 4096x3072 | ct2/8bit | -3 | 1365x1024 | 1365x1024 | ok |
+| big/syn_many_idat_8k.png | 4096x3072 | ct2/8bit | -4 | 1024x768 | 1024x768 | ok |
+| big/syn_many_idat_8k.png | 4096x3072 | ct2/8bit | -5 | 819x614 | 819x614 | ok |
 | real/diagram_sequence_dark.png | 1568x1434 | ct2/8bit | 2 | 3136x2868 | 3136x2868 | ok |
 | real/diagram_sequence_dark.png | 1568x1434 | ct2/8bit | 3 | 4704x4302 | 4704x4302 | ok |
 | real/diagram_sequence_dark.png | 1568x1434 | ct2/8bit | 4 | 6272x5736 | 6272x5736 | ok |
