@@ -1293,7 +1293,7 @@ priv fn fused_opaque_stripe(
                 need_score = true
             } else {
                 let dst = chunk_buf.slice_mut(off, off + stride)
-                if need_score || (dy & 7u64) == 0u64 {
+                if need_score || (dy & 15u64) == 0u64 {
                     hint = image.png.filter_row_hint(cur, up, true, hint, mut dst)
                     need_score = false
                 } else {
@@ -1354,7 +1354,7 @@ priv fn filter_and_compress_stripe(
                 continue
             }
             let dst = raw.slice_mut(dy * stride, (dy + 1) * stride)
-            if !rgb || need_score || (dy & 7u64) == 0u64 {
+            if !rgb || need_score || (dy & 15u64) == 0u64 {
                 hint = image.png.filter_row_hint(cur, up, rgb, hint, mut dst)
                 need_score = false
             } else {
