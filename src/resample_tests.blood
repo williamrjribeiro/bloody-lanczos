@@ -463,3 +463,26 @@ test "parallel resize matches single-threaded resize byte for byte" {
     assert par_up == st_up
     assert par_dn == st_dn
 }
+
+test "strided RGB8 1-row downscale matches RGBA8 resize exactly" {
+    // Regression test for 7x1 RGB8 -> 2x1 / 1x1 (!need_v tail path with widen_rgb_row_simd).
+    let rgba = Vec.with_capacity_u8(7 * 4)
+    let raw = Vec.with_capacity_u8(1 + 7 * 3)
+    raw.push(0u8)
+    for x in 0..7u64 {
+        let r = (20 + x * 30).to_u8()
+        let g = (200 - x * 25).to_u8()
+        let b = (50 + x * 20).to_u8()
+        rgba.push(r); rgba.push(g); rgba.push(b); rgba.push(255u8)
+        raw.push(r); raw.push(g); raw.push(b)
+    }
+    for ow in [1u32, 2u32, 3u32, 5u32] {
+        let want = resize_rgba(rgba, 7, 1, ow, 1)
+        let plan = Plan.new_rgb_strided(7, 1, 1 + 7 * 3, ow, 1)
+        let got = Vec.zeroed_u8(ow.to_u64() * 4)
+        plan.render_rows_pairs(raw, 0, 1, { _, cur, _ =>
+            let _ = std.slice.copy_bytes(mut got.view_of_mut(), cur)
+        })
+        assert got == want
+    }
+}

@@ -185,11 +185,12 @@ priv fn widen_rgb_row_simd(src: [u8], at: u64, w: u64, mut dst: [f32], dst_at: u
         return
     }
     let sh = std.simd.u8x16.from_array([0, 1, 2, 16, 3, 4, 5, 16, 6, 7, 8, 16, 9, 10, 11, 16])
+    let alpha_ff = std.simd.u8x16.from_array([0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255])
     let x: u64 = 0
     if src.len() >= 16 && at <= src.len() - 16 {
         let max_s = src.len() - 16
         while x + 4 <= w && at + x * 3 <= max_s {
-            let v = std.simd.u8x16.swizzle(std.simd.u8x16.load(src, at + x * 3), sh)
+            let v = std.simd.u8x16.swizzle(std.simd.u8x16.load(src, at + x * 3), sh) | alpha_ff
             let dp = dst_at + x * 4
             std.simd.f32x8.store_slice(widen16_lo(v), mut dst, dp)
             std.simd.f32x8.store_slice(widen16_hi(v), mut dst, dp + 8)
@@ -572,7 +573,11 @@ priv fn unpremultiply_row_mode(line: [f32], n: u64, opaque: bool, mut out: [u8],
         done += 4
     }
     for x in done..n {
-        unpremultiply_one(line, x, mut out, o + x * 4)
+        if opaque {
+            emit_1px_f32(std.simd.f32x4.load_slice(line, x * 4), true, mut out, o + x * 4)
+        } else {
+            unpremultiply_one(line, x, mut out, o + x * 4)
+        }
     }
 }
 
