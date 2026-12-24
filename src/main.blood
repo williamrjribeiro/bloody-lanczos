@@ -17,7 +17,7 @@ pub struct Timing {
 }
 
 /// `ns` as milliseconds with three decimals, e.g. `12.345`.
-pub fn ms_text(ns: u64) -> str {
+priv fn ms_text(ns: u64) -> str {
     let us = ns / 1000
     let frac = us % 1000
     let pad = if frac < 10 { "00" } else if frac < 100 { "0" } else { "" }
@@ -37,8 +37,7 @@ pub fn convert(req: cli.Request) -> Timing needs { std.sys.Fs } fails { pngio.Er
     let out_h = cli.scaled(info.h, req.factor)
     pngio.check_output(out_w, out_h)?
     let t0 = std.perf.now_ns()
-    let src = pngio.decode(bytes)?
-    if src.w != info.w || src.h != info.h { fail pngio.Error.Corrupt }
+    let src = pngio.decode(bytes, info)?
     let t1 = std.perf.now_ns()
     let px = resample.resize_rgba(src.pixels, src.w, src.h, out_w.to_u32(), out_h.to_u32())
     let t2 = std.perf.now_ns()
@@ -47,6 +46,11 @@ pub fn convert(req: cli.Request) -> Timing needs { std.sys.Fs } fails { pngio.Er
     pngio.write(req.output, png)?
     let t4 = std.perf.now_ns()
     Timing { decode_ns: t1 - t0, resample_ns: t2 - t1, encode_ns: t3 - t2, write_ns: t4 - t3 }
+}
+
+/// The message when the output was written but its path could not be printed.
+priv fn stdout_failed(output: str) -> str {
+    "wrote $output but could not print its path to stdout"
 }
 
 priv fn say_error(msg: str) needs { std.sys.Stdio } {
@@ -73,7 +77,7 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env 
     }
     std.sys.Stdio.write_out("${req.output}\n") catch {
         std.sys.IoError { .. } => {
-            say_error("cannot write to stdout")
+            say_error(stdout_failed(req.output))
             return 1
         },
     }

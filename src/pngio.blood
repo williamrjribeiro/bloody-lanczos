@@ -8,8 +8,16 @@ pub const SIGNATURE: [u8; 8] = b"\x89PNG\r\n\x1a\n"
 /// Largest source file read, in bytes (1 GiB).
 pub const MAX_FILE_BYTES: u64 = 1_073_741_824
 
-/// Largest output the program accepts, in pixels (128 Mi).
-pub const MAX_OUTPUT_PIXELS: u64 = 134_217_728
+/// Largest output, in pixels (64 Mi). The plan asked for 128 Mi, but `image.png_encode`
+/// refuses any raster over `image.MAX_RASTER_PIXELS`, so that is the real limit.
+pub const MAX_OUTPUT_PIXELS: u64 = 67_108_864
+
+/// Largest filtered raster `image.png_encode` accepts, in bytes: `h * (1 + 4 * w)` for RGBA8
+/// rows with their filter byte must not exceed it.
+pub const MAX_OUTPUT_ROW_BYTES: u64 = 268_435_456
+
+/// Most chunks a source may have: one per 12 bytes (the smallest chunk) of the largest file.
+pub const MAX_CHUNKS: u64 = MAX_FILE_BYTES / 12
 
 /// What the chunk scan learned: the IHDR fields and the colour chunks to carry over.
 pub struct Scan {
@@ -18,8 +26,10 @@ pub struct Scan {
     pub depth: u8
     pub color: u8
     pub interlace: u8
-    /// Complete `gAMA`, `cHRM`, `sRGB`, `iCCP` and `cICP` chunks (length, type, data, CRC),
-    /// in file order.
+    /// Offset just past the IEND chunk; bytes after it are ignored.
+    pub end: u64
+    /// Complete `gAMA`, `cHRM`, `sRGB`, `iCCP` (colour sources only) and `cICP` chunks
+    /// (length, type, data, CRC), in file order.
     pub colour_chunks: Vec<u8>
 }
 
@@ -39,6 +49,8 @@ pub enum Error {
     BadChunk { at: u64 }
     /// IHDR missing, not first, or with an illegal field.
     BadHeader { why: str }
+    /// A `tRNS` chunk of the wrong length for the colour type, or one where none may be.
+    BadTransparency
     /// An animated PNG (`acTL` chunk).
     Animated
     /// The image data did not decode.
@@ -47,8 +59,8 @@ pub enum Error {
     Unsupported
     /// The source has more pixels than the decoder allows.
     InputTooLarge { w: u32, h: u32 }
-    /// The output would have more pixels than the program allows.
-    OutputTooLarge { w: u64, h: u64, limit: u64 }
+    /// The output would be larger than the encoder accepts.
+    OutputTooLarge { w: u64, h: u64 }
     /// The output PNG could not be encoded.
     Encode
     /// The output could not be written.
@@ -65,11 +77,12 @@ pub fn Error.message(e: Error) -> str {
         .BadCrc { chunk } => "corrupt PNG: CRC mismatch in $chunk chunk",
         .BadChunk { at } => "corrupt PNG: invalid chunk at byte $at",
         .BadHeader { why } => "corrupt PNG: bad IHDR ($why)",
+        .BadTransparency => "corrupt PNG: invalid tRNS chunk",
         .Animated => "unsupported PNG: animated PNG (APNG, acTL chunk) is not supported",
         .Corrupt => "corrupt PNG: image data could not be decoded",
         .Unsupported => "unsupported PNG: the decoder does not support this image",
         .InputTooLarge { w, h } => "input image ${w}x$h is too large to decode (limit ${image.DEFAULT_MAX_PIXELS} pixels)",
-        .OutputTooLarge { w, h, limit } => "output image ${w}x$h (${w * h} pixels) is over the limit of $limit pixels",
+        .OutputTooLarge { w, h } => "output image ${w}x$h is too large (the PNG encoder takes at most $MAX_OUTPUT_PIXELS pixels and $MAX_OUTPUT_ROW_BYTES bytes of RGBA rows)",
         .Encode => "cannot encode the output PNG",
         .Write { path, kind } => "cannot write $path: ${io_reason(kind)}",
     }
@@ -141,15 +154,20 @@ priv fn check_ihdr(d: [u8]) -> Scan fails { Error } {
     if !depth_ok(color, depth) { fail Error.BadHeader { why: "colour type $color with bit depth $depth" } }
     if d[10] != 0 || d[11] != 0 { fail Error.BadHeader { why: "unknown compression or filter method" } }
     if d[12] > 1 { fail Error.BadHeader { why: "unknown interlace method" } }
-    Scan { w, h, depth, color, interlace: d[12], colour_chunks: [] }
+    Scan { w, h, depth, color, interlace: d[12], end: 0, colour_chunks: [] }
 }
 
 /// Walks the chunk list: checks the signature, every chunk's length, type and CRC, that IHDR
-/// comes first and is legal, and that the file is not animated; keeps the colour chunks.
+/// comes first and is legal, that any `tRNS` fits, and that the file is not animated; keeps
+/// the colour chunks (not `iCCP` for grey sources, whose output is RGB). Stops at IEND.
 pub fn scan(data: [u8]) -> Scan fails { Error } {
     let n = data.len()
     if n < 8 || !data[0..8].eq(SIGNATURE) { fail Error.NotPng }
     let found: Option<Scan> = .None
+    let grey = false
+    let color: u8 = 0
+    let depth: u8 = 0
+    let palette: Option<u32> = .None
     let colour: Vec<u8> = []
     let at: u64 = 8
     loop {
@@ -168,23 +186,31 @@ pub fn scan(data: [u8]) -> Scan fails { Error } {
         if found is .None {
             if !t.eq(b"IHDR") { fail Error.BadHeader { why: "first chunk is not IHDR" } }
             if len != 13 { fail Error.BadHeader { why: "IHDR length is not 13" } }
-            found = .Some(check_ihdr(body)?)
+            let s = check_ihdr(body)?
+            color = s.color
+            depth = s.depth
+            grey = color == 0 || color == 4
+            found = .Some(s)
         } else if t.eq(b"IHDR") {
             fail Error.BadHeader { why: "second IHDR chunk" }
         }
         if t.eq(b"acTL") { fail Error.Animated }
-        if is_colour_chunk(t) { colour.push_bytes(data[at..end]) }
+        if t.eq(b"PLTE") { palette = image.png_plte_entries(color, depth, len) }
+        if t.eq(b"tRNS") && !image.png_trns_len_ok(color, len, palette) { fail Error.BadTransparency }
+        if is_colour_chunk(t) && !(grey && t.eq(b"iCCP")) { colour.push_bytes(data[at..end]) }
         if t.eq(b"IEND") { break }
         at = end
     }
     let .Some(s) = found else { fail Error.BadHeader { why: "no IHDR" } }
-    Scan { colour_chunks: move colour, ..s }
+    Scan { end: at + 12, colour_chunks: move colour, ..s }
 }
 
-/// The output pixel count is within `MAX_OUTPUT_PIXELS` and the encoder's single-raster limit.
+/// The output fits what `image.png_encode` accepts, assuming RGBA8: at most
+/// `MAX_OUTPUT_PIXELS` pixels and `MAX_OUTPUT_ROW_BYTES` filtered bytes. Never overflows.
 pub fn check_output(w: u64, h: u64) fails { Error } {
-    let limit = std.num.min(MAX_OUTPUT_PIXELS, image.MAX_RASTER_PIXELS)
-    if w * h > limit { fail Error.OutputTooLarge { w, h, limit } }
+    // Each side at most 64 Mi first, so the products below fit in u64.
+    if w > MAX_OUTPUT_PIXELS || h > MAX_OUTPUT_PIXELS { fail Error.OutputTooLarge { w, h } }
+    if w * h > MAX_OUTPUT_PIXELS || h * (1 + 4 * w) > MAX_OUTPUT_ROW_BYTES { fail Error.OutputTooLarge { w, h } }
 }
 
 priv fn from_image(e: image.Error) -> Error {
@@ -195,17 +221,22 @@ priv fn from_image(e: image.Error) -> Error {
     }
 }
 
-/// Decodes to straight RGBA8 (16-bit samples keep their high byte).
-pub fn decode(data: [u8]) -> image.Image fails { Error } {
-    image.png_decode(data, image.Caps.default(), .Libpng) catch {
+/// Decodes the scanned PNG to straight RGBA8 (16-bit samples keep their high byte). Bytes
+/// after IEND are ignored; the chunk count is bounded only by the file-size cap.
+pub fn decode(data: [u8], s: Scan) -> image.Image fails { Error } {
+    let caps = image.Caps { max_chunks: MAX_CHUNKS, ..image.Caps.default() }
+    let img = image.png_decode(data[0..s.end], caps, .Libpng) catch {
         e => fail from_image(e),
     }
+    if img.w != s.w || img.h != s.h { fail Error.Corrupt }
+    img
 }
 
 /// Encodes straight RGBA8 `img` and inserts `colour_chunks` (complete chunks) right after IHDR.
 pub fn encode(img: image.Image, colour_chunks: [u8]) -> Vec<u8> fails { Error } {
     let png = image.png_encode(img) catch {
-        _ => fail Error.Encode,
+        image.Error.PixelLimit { .. } => fail Error.OutputTooLarge { w: img.w.to_u64(), h: img.h.to_u64() },
+        image.Error.Malformed | image.Error.Unsupported => fail Error.Encode,
     }
     insert_after_ihdr(move png, colour_chunks)
 }
