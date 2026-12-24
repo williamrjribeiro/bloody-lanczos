@@ -1297,3 +1297,37 @@ Kept speed commits on `opt-io` (8 total, 7 active on default path + `635a14b` on
 - Bad inputs (`scripts/invalid_inputs.sh`): **38 cases, 0 failed**.
 - Amended file-size rule (457 outputs vs `8c58d80`): **PASS** — total `253,635,069 -> 271,031,215` (**`+6.859%`** `<= +10%`), worst any `synthetic/syn_greya16.png x5` (`6,342 -> 14,165`, `+123.35%`), worst >100 KiB `real/ui_tab_picker.png x2` (`486,547 -> 569,409`, **`+17.03%`** `<= ~17%`). Secondary 13-case benchmark set: `14,628,438 -> 16,568,449` (`+13.26%`).
 - `unsafe`: **0** in `src/`; checksums, bounds checks, and atomic write intact. Peak RSS within `0.2–0.7 MiB` on benchmark images (`-36 MiB` on `syn_many_idat_8k`).
+
+### Independent verification of Round 4 (`opt-io` `1d798ed`, supervisor, clean clone, 24 Dec 2026)
+
+**Round 4 experiment tally:** **32 experiments** (`#37`–`#68`), of which **8 speed commits** are kept in the final state (`635a14b`, `d5bff7e`, `7692f24`, `82bcd47`, `655622e`, `787f0e4`, `6f31d11`, `51a32ea`) and **24 were undone** (counting the re-applied shallower search `#63` and `#68`). `#38` `Fast` default and `#42` fixed `Up` were undone earlier under the original per-file 10% limit and later re-applied and kept (`#64` / `#65`) after William's 24 Dec 2026 amendment. Note that `#66` (`6f31d11`, fixed `Up` on all RGB rows after row 0) and `#67` (`51a32ea`, `ffpng`-style zero-residual fast path in `wave8_rgb_up_paeth`) were extra experiments run after the decision, beyond the queued recheck.
+
+**File-size basis:** all size percentages compare the **same input image at the same scale**, saved by `8c58d80` and by the final version (`1d798ed`, default mode).
+
+**Independent alternating benchmark** (clean clone, default release build, `1d798ed` vs `8c58d80`, 9 rounds with A/A pair, started on an idle machine at load `0.92`; raw CSV in `results/opt3/indep_final_vs_8c58d80.csv`; sums of per-case medians over the 11 non-tiny benchmark cases):
+
+| Stage | 1T `8c58d80` (A / A) | 1T final (`1d798ed`) | 1T change | 8T `8c58d80` (A / A) | 8T final (`1d798ed`) | 8T change |
+|---|---:|---:|---:|---:|---:|---:|
+| Read (`decode_ms`) | 137.80 / 142.12 (+3.1%) | **113.86** | **-17.4%** | 134.86 / 129.92 (-3.7%) | **98.45** | **-27.0%** |
+| Scale (`resample_ms`) | 318.01 / 320.49 (+0.8%) | 311.29 | -2.1% | 63.09 / 70.16 (+11.2%) | 61.70 | -2.2% |
+| Save (`encode + write`) | 834.93 / 851.71 (+2.0%) | **476.75** | **-42.9%** | 187.84 / 190.65 (+1.5%) | **127.63** | **-32.1%** |
+| **Whole command (`wall`)** | **1480.56 / 1515.54 (+2.4%)** | **1092.82** | **-26.2%** | **600.81 / 608.53 (+1.3%)** | **499.01** | **-16.9%** |
+| Whole command incl. 2 tiny icon cases | 1510.29 / 1544.91 | 1124.00 | -25.6% | 629.28 / 636.40 | 527.67 | -16.2% |
+
+- **Pillow whole command** (same 11 cases, fresh process each run): `9,927 ms` (1T run) / `9,598 ms` (8T run), vs final `1,093 ms` (1T) / `499 ms` (8T).
+- **Peak RSS (max over cases):** 1T `56.3 -> 56.4 MiB`; 8T `69.5 -> 69.7 MiB`; Pillow `458.7 MiB`.
+- **Noise:** the A/A pair differs by up to about 3–4% on read/save/wall (8T scale A/A `+11%`); an earlier attempt at 14:48 was disturbed by another job on the machine and was discarded.
+
+**Independent correctness & size checks (clean clone of `1d798ed`):**
+
+| Check | Result |
+|---|---|
+| `blood check`, `blood lint`, `blood test` | `check` ok; `lint` exit 0 with 0 findings in `src/`; **70 / 70** tests pass |
+| 472 size cases (final and `8c58d80`) | **457 ok, 15 refused as expected, 0 failed** |
+| Decoded pixels vs `8c58d80` | **0 / 457** decoded-pixel differences at default threads, 1T, and 8T; 187 / 457 files byte-different (recompressed) |
+| 1T vs 8T (final binary) | **457 / 457 byte-identical** |
+| Pillow (`ulimit -v 4000000`) | **427 pass, 30 fail** — the same 30 cases as `8c58d80` |
+| Invalid inputs | **38 cases, 0 failed** |
+| New malformed/varied decode cases (`malformed.py`, 131 PNGs: 78 valid, 53 malformed across bad filter bytes at rows `0..699` incl. parallel-chunk boundaries, truncated deflate/stored streams, bad Adler-32, bad NLEN, trailing garbage, extra/short data, non-consecutive IDAT, corrupt IDAT CRC, bad zlib header, FDICT, mixed stored+deflate, empty/tiny IDATs, widths `1..333`, all filter patterns; x2 and -2, `8c58d80` and final, 1T and 8T) | **0 failures** (valid files decode to identical pixels; malformed files rejected with no output left behind, same exit status as `8c58d80`) |
+| `BLOOD_LANCZOS_COMPRESS` mode check | Final: unset, `"fast"`, `"FAST"`, `"xyz"` -> byte-identical `Fast` output (`ui_tab_picker x2`, `569,409` B); `"balanced"` -> `546,054` B. `8c58d80`: unset/`"balanced"`/`"xyz"` -> `Balanced`, `"fast"` -> `Fast`. Both modes remain selectable |
+| Sizes (457 outputs, default mode, same input and scale, vs `8c58d80`) | Total `253,635,069 -> 271,031,215` B (**`+6.859%`**, limit `+10%`); worst any size `syn_greya16 x5` `6,342 -> 14,165` B (`+123.35%`); worst >100 KiB `ui_tab_picker x2` `486,547 -> 569,409` B (**`+17.03%`**); 27 files >100 KiB grew >10%, 1 grew >17%; 18 files shrank |
