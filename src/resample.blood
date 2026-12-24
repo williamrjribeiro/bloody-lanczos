@@ -1233,7 +1233,10 @@ pub fn Plan.render_rows_pairs(
     }
     let use_8 = plan.need_h && ow < iw
     let cap = plan.vtaps.stride + (if use_8 { 7u64 } else { 3u64 })
-    let ring = Vec.filled(cap * rstride, 0.0f32)
+    // Pad ring row pitch by 48 floats (192 B, matching stb_image_resize2) when row byte size
+    // is a multiple of 1024/2048/4096 B to avoid L1/4K-aliasing conflicts across vertical taps.
+    let rpitch = if (rstride & 255u64) == 0u64 { rstride + 48u64 } else { rstride }
+    let ring = Vec.filled(cap * rpitch, 0.0f32)
     let pm = Vec.filled(pm_stride * (if use_8 { 8u64 } else { 4u64 }), 0.0f32)
     let offs = Vec.filled(plan.vtaps.stride, 0u64)
     let vw: [f32] = plan.vtaps.weights
@@ -1256,14 +1259,14 @@ pub fn Plan.render_rows_pairs(
                 stage_src_row(plan, src, next + 6, mut pm, pm_stride * 6)
                 stage_src_row(plan, src, next + 7, mut pm, pm_stride * 7)
                 let pv = pm.view_of()
-                let o0 = (next % cap) * rstride
-                let o1 = ((next + 1) % cap) * rstride
-                let o2 = ((next + 2) % cap) * rstride
-                let o3 = ((next + 3) % cap) * rstride
-                let o4 = ((next + 4) % cap) * rstride
-                let o5 = ((next + 5) % cap) * rstride
-                let o6 = ((next + 6) % cap) * rstride
-                let o7 = ((next + 7) % cap) * rstride
+                let o0 = (next % cap) * rpitch
+                let o1 = ((next + 1) % cap) * rpitch
+                let o2 = ((next + 2) % cap) * rpitch
+                let o3 = ((next + 3) % cap) * rpitch
+                let o4 = ((next + 4) % cap) * rpitch
+                let o5 = ((next + 5) % cap) * rpitch
+                let o6 = ((next + 6) % cap) * rpitch
+                let o7 = ((next + 7) % cap) * rpitch
                 filter_8rows_f32x8(
                     pv[0..pm_stride], pv[pm_stride..pm_stride * 2],
                     pv[pm_stride * 2..pm_stride * 3], pv[pm_stride * 3..pm_stride * 4],
@@ -1278,10 +1281,10 @@ pub fn Plan.render_rows_pairs(
                 stage_src_row(plan, src, next + 2, mut pm, pm_stride * 2)
                 stage_src_row(plan, src, next + 3, mut pm, pm_stride * 3)
                 let pv = pm.view_of()
-                let o0 = (next % cap) * rstride
-                let o1 = ((next + 1) % cap) * rstride
-                let o2 = ((next + 2) % cap) * rstride
-                let o3 = ((next + 3) % cap) * rstride
+                let o0 = (next % cap) * rpitch
+                let o1 = ((next + 1) % cap) * rpitch
+                let o2 = ((next + 2) % cap) * rpitch
+                let o3 = ((next + 3) % cap) * rpitch
                 filter_4rows_f32x8(
                     pv[0..pm_stride], pv[pm_stride..pm_stride * 2],
                     pv[pm_stride * 2..pm_stride * 3], pv[pm_stride * 3..pm_stride * 4],
@@ -1289,7 +1292,7 @@ pub fn Plan.render_rows_pairs(
                 )
                 next += 4
             } else {
-                let at = (next % cap) * rstride
+                let at = (next % cap) * rpitch
                 if plan.need_h {
                     stage_src_row(plan, src, next, mut pm, 0)
                     filter_1row_f32x8(pm.view_of()[0..pm_stride], plan.htaps, mut ring, at)
@@ -1300,7 +1303,7 @@ pub fn Plan.render_rows_pairs(
             }
         }
         for j in 0..n {
-            offs[j] = ((first + j) % cap) * rstride
+            offs[j] = ((first + j) % cap) * rpitch
         }
         let cur_slice = cur.view_of_mut()
         vert_emit_row(ring, offs, n, vw, oy * plan.vtaps.stride, ow, plan.opaque, mut cur_slice)
@@ -1327,7 +1330,8 @@ priv fn resize_band_v(
     let pm_stride = iw * 4 + 4
     let use_8 = need_h && ow < iw
     let cap = vtaps.stride + (if use_8 { 7u64 } else { 3u64 })
-    let ring = Vec.filled(cap * rstride, 0.0f32)
+    let rpitch = if (rstride & 255u64) == 0u64 { rstride + 48u64 } else { rstride }
+    let ring = Vec.filled(cap * rpitch, 0.0f32)
     let pm = Vec.filled(pm_stride * (if use_8 { 8u64 } else { 4u64 }), 0.0f32)
     let offs = Vec.filled(vtaps.stride, 0u64)
     let vw: [f32] = vtaps.weights
@@ -1350,14 +1354,14 @@ priv fn resize_band_v(
                 premultiply_row_simd(src, (next + 6) * iw * 4, iw, opaque, mut pm, pm_stride * 6)
                 premultiply_row_simd(src, (next + 7) * iw * 4, iw, opaque, mut pm, pm_stride * 7)
                 let pv = pm.view_of()
-                let o0 = (next % cap) * rstride
-                let o1 = ((next + 1) % cap) * rstride
-                let o2 = ((next + 2) % cap) * rstride
-                let o3 = ((next + 3) % cap) * rstride
-                let o4 = ((next + 4) % cap) * rstride
-                let o5 = ((next + 5) % cap) * rstride
-                let o6 = ((next + 6) % cap) * rstride
-                let o7 = ((next + 7) % cap) * rstride
+                let o0 = (next % cap) * rpitch
+                let o1 = ((next + 1) % cap) * rpitch
+                let o2 = ((next + 2) % cap) * rpitch
+                let o3 = ((next + 3) % cap) * rpitch
+                let o4 = ((next + 4) % cap) * rpitch
+                let o5 = ((next + 5) % cap) * rpitch
+                let o6 = ((next + 6) % cap) * rpitch
+                let o7 = ((next + 7) % cap) * rpitch
                 filter_8rows_f32x8(
                     pv[0..pm_stride], pv[pm_stride..pm_stride * 2],
                     pv[pm_stride * 2..pm_stride * 3], pv[pm_stride * 3..pm_stride * 4],
@@ -1372,10 +1376,10 @@ priv fn resize_band_v(
                 premultiply_row_simd(src, (next + 2) * iw * 4, iw, opaque, mut pm, pm_stride * 2)
                 premultiply_row_simd(src, (next + 3) * iw * 4, iw, opaque, mut pm, pm_stride * 3)
                 let pv = pm.view_of()
-                let o0 = (next % cap) * rstride
-                let o1 = ((next + 1) % cap) * rstride
-                let o2 = ((next + 2) % cap) * rstride
-                let o3 = ((next + 3) % cap) * rstride
+                let o0 = (next % cap) * rpitch
+                let o1 = ((next + 1) % cap) * rpitch
+                let o2 = ((next + 2) % cap) * rpitch
+                let o3 = ((next + 3) % cap) * rpitch
                 filter_4rows_f32x8(
                     pv[0..pm_stride], pv[pm_stride..pm_stride * 2],
                     pv[pm_stride * 2..pm_stride * 3], pv[pm_stride * 3..pm_stride * 4],
@@ -1383,7 +1387,7 @@ priv fn resize_band_v(
                 )
                 next += 4
             } else {
-                let at = (next % cap) * rstride
+                let at = (next % cap) * rpitch
                 if need_h {
                     premultiply_row_simd(src, next * iw * 4, iw, opaque, mut pm, 0)
                     filter_1row_f32x8(pm.view_of()[0..pm_stride], htaps, mut ring, at)
@@ -1394,7 +1398,7 @@ priv fn resize_band_v(
             }
         }
         for j in 0..n {
-            offs[j] = ((first + j) % cap) * rstride
+            offs[j] = ((first + j) % cap) * rpitch
         }
         let local_y = oy - oy_start
         vert_emit_row(ring, offs, n, vw, oy * vtaps.stride, ow, opaque, mut band[local_y * rstride..(local_y + 1) * rstride])
