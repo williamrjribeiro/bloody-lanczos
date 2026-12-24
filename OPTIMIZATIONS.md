@@ -723,7 +723,7 @@ few bytes.
 - [fast_image_resize](https://github.com/Cykooz/fast_image_resize): zero-coefficient trimming (#23); fixed-point kernels (skipped, slow in round 2).
 - [avir / lancir](https://github.com/avaneev/avir/blob/master/lancir.h): work-aware stripe sizing (#29); cache-budget bands (skipped).
 - [Pillow Resample.c](https://github.com/python-pillow/Pillow/blob/main/src/libImaging/Resample.c): axis-order choice (skipped, not applicable).
-- [zenresize analysis](https://github.com/kornelski/zenresize): column tiling (skipped, reported negative result there).
+- [zenresize analysis](https://github.com/imazen/zenresize/blob/main/TILED_VFILTER_ANALYSIS.md): column tiling (skipped, reported negative result there).
 - A Zig resampler (TensorFold `resample.zig`): fixed-point kernels (skipped).
 
 Only techniques were taken; no third-party code was copied, built or run.
