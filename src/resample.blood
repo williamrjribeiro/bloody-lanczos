@@ -668,93 +668,6 @@ priv fn emit_1px_f32(v: simd<f32, 4>, opaque: bool, mut out: [u8], p: u64) {
     }
 }
 
-/// Dedicated 2-output-row opaque 6-tap vertical pass: reads each of the 6 shared ring rows
-/// once from cache and emits two consecutive output rows (`out_a`, `out_b`) in lockstep.
-priv fn vert_emit_6_2rows_opaque(
-    r0: [f32], r1: [f32], r2: [f32], r3: [f32], r4: [f32], r5: [f32],
-    wa0: f32, wa1: f32, wa2: f32, wa3: f32, wa4: f32, wa5: f32,
-    wb0: f32, wb1: f32, wb2: f32, wb3: f32, wb4: f32, wb5: f32,
-    ow: u64, mut out_a: [u8], mut out_b: [u8],
-) {
-    let len = ow * 4
-    if r0.len() < len || r1.len() < len || r2.len() < len || r3.len() < len || r4.len() < len || r5.len() < len || out_a.len() < len || out_b.len() < len {
-        return
-    }
-    let quads = ow / 4
-    let lim = quads * 16
-    if quads > 0 {
-        let s0 = r0[0..lim]; let s1 = r1[0..lim]; let s2 = r2[0..lim]
-        let s3 = r3[0..lim]; let s4 = r4[0..lim]; let s5 = r5[0..lim]
-        let half = std.simd.f32x8.splat(0.5f32)
-        for g in 0..quads {
-            let k = g * 16
-            let x0 = std.simd.f32x8.load_slice(s0, k)
-            let x1 = std.simd.f32x8.load_slice(s0, k + 8)
-            let va0 = std.simd.f32x8.splat(wa0); let vb0 = std.simd.f32x8.splat(wb0)
-            let a0 = va0 * x0; let a1 = va0 * x1
-            let b0 = vb0 * x0; let b1 = vb0 * x1
-
-            let y0 = std.simd.f32x8.load_slice(s1, k)
-            let y1 = std.simd.f32x8.load_slice(s1, k + 8)
-            let va1 = std.simd.f32x8.splat(wa1); let vb1 = std.simd.f32x8.splat(wb1)
-            a0 = std.simd.f32x8.fma(va1, y0, a0); a1 = std.simd.f32x8.fma(va1, y1, a1)
-            b0 = std.simd.f32x8.fma(vb1, y0, b0); b1 = std.simd.f32x8.fma(vb1, y1, b1)
-
-            let z0 = std.simd.f32x8.load_slice(s2, k)
-            let z1 = std.simd.f32x8.load_slice(s2, k + 8)
-            let va2 = std.simd.f32x8.splat(wa2); let vb2 = std.simd.f32x8.splat(wb2)
-            a0 = std.simd.f32x8.fma(va2, z0, a0); a1 = std.simd.f32x8.fma(va2, z1, a1)
-            b0 = std.simd.f32x8.fma(vb2, z0, b0); b1 = std.simd.f32x8.fma(vb2, z1, b1)
-
-            let p0 = std.simd.f32x8.load_slice(s3, k)
-            let p1 = std.simd.f32x8.load_slice(s3, k + 8)
-            let va3 = std.simd.f32x8.splat(wa3); let vb3 = std.simd.f32x8.splat(wb3)
-            a0 = std.simd.f32x8.fma(va3, p0, a0); a1 = std.simd.f32x8.fma(va3, p1, a1)
-            b0 = std.simd.f32x8.fma(vb3, p0, b0); b1 = std.simd.f32x8.fma(vb3, p1, b1)
-
-            let q0 = std.simd.f32x8.load_slice(s4, k)
-            let q1 = std.simd.f32x8.load_slice(s4, k + 8)
-            let va4 = std.simd.f32x8.splat(wa4); let vb4 = std.simd.f32x8.splat(wb4)
-            a0 = std.simd.f32x8.fma(va4, q0, a0); a1 = std.simd.f32x8.fma(va4, q1, a1)
-            b0 = std.simd.f32x8.fma(vb4, q0, b0); b1 = std.simd.f32x8.fma(vb4, q1, b1)
-
-            let t0 = std.simd.f32x8.load_slice(s5, k)
-            let t1 = std.simd.f32x8.load_slice(s5, k + 8)
-            let va5 = std.simd.f32x8.splat(wa5); let vb5 = std.simd.f32x8.splat(wb5)
-            a0 = std.simd.f32x8.fma(va5, t0, a0); a1 = std.simd.f32x8.fma(va5, t1, a1)
-            b0 = std.simd.f32x8.fma(vb5, t0, b0); b1 = std.simd.f32x8.fma(vb5, t1, b1)
-
-            store_low_bytes(
-                floor_biased(std.simd.f32x8.clamp(a0, 0.0f32, 255.0f32) + half),
-                floor_biased(std.simd.f32x8.clamp(a1, 0.0f32, 255.0f32) + half),
-                true, mut out_a, k,
-            )
-            store_low_bytes(
-                floor_biased(std.simd.f32x8.clamp(b0, 0.0f32, 255.0f32) + half),
-                floor_biased(std.simd.f32x8.clamp(b1, 0.0f32, 255.0f32) + half),
-                true, mut out_b, k,
-            )
-        }
-    }
-    let ua0 = std.simd.f32x4.splat(wa0); let ua1 = std.simd.f32x4.splat(wa1); let ua2 = std.simd.f32x4.splat(wa2)
-    let ua3 = std.simd.f32x4.splat(wa3); let ua4 = std.simd.f32x4.splat(wa4); let ua5 = std.simd.f32x4.splat(wa5)
-    let ub0 = std.simd.f32x4.splat(wb0); let ub1 = std.simd.f32x4.splat(wb1); let ub2 = std.simd.f32x4.splat(wb2)
-    let ub3 = std.simd.f32x4.splat(wb3); let ub4 = std.simd.f32x4.splat(wb4); let ub5 = std.simd.f32x4.splat(wb5)
-    for x in quads * 4..ow {
-        let k = x * 4
-        let c0 = std.simd.f32x4.load_slice(r0, k)
-        let c1 = std.simd.f32x4.load_slice(r1, k)
-        let c2 = std.simd.f32x4.load_slice(r2, k)
-        let c3 = std.simd.f32x4.load_slice(r3, k)
-        let c4 = std.simd.f32x4.load_slice(r4, k)
-        let c5 = std.simd.f32x4.load_slice(r5, k)
-        let acc_a = std.simd.f32x4.fma(ua5, c5, std.simd.f32x4.fma(ua4, c4, std.simd.f32x4.fma(ua3, c3, std.simd.f32x4.fma(ua2, c2, std.simd.f32x4.fma(ua1, c1, ua0 * c0)))))
-        let acc_b = std.simd.f32x4.fma(ub5, c5, std.simd.f32x4.fma(ub4, c4, std.simd.f32x4.fma(ub3, c3, std.simd.f32x4.fma(ub2, c2, std.simd.f32x4.fma(ub1, c1, ub0 * c0)))))
-        emit_1px_f32(acc_a, true, mut out_a, k)
-        emit_1px_f32(acc_b, true, mut out_b, k)
-    }
-}
-
 /// Dedicated 6-tap fused vertical + unpremultiply pass (zero inner bounds checks via pre-slicing).
 priv fn vert_emit_6(
     r0: [f32], r1: [f32], r2: [f32], r3: [f32], r4: [f32], r5: [f32],
@@ -1199,17 +1112,13 @@ pub fn Plan.render_rows_pairs(
         }
         return
     }
-    let nxt = Vec.zeroed_u8(rstride)
     let cap = plan.vtaps.stride + 3
     let ring = Vec.filled(cap * rstride, 0.0f32)
     let pm4 = Vec.filled(pm_stride * 4, 0.0f32)
     let offs = Vec.filled(plan.vtaps.stride, 0u64)
     let vw: [f32] = plan.vtaps.weights
-    let vstride = plan.vtaps.stride
-    let rlim = ring.len() - rstride
     let next = plan.vtaps.first[r_start]
-    let oy = r_start
-    while oy < y1 {
+    for oy in r_start..y1 {
         let first = plan.vtaps.first[oy]
         let n = plan.vtaps.count[oy]
         if next < first {
@@ -1243,46 +1152,11 @@ pub fn Plan.render_rows_pairs(
                 next += 1
             }
         }
-        if plan.opaque && n == 6 && oy + 1 < y1 && plan.vtaps.count[oy + 1] == 6 && plan.vtaps.first[oy + 1] == first {
-            let o0 = (first % cap) * rstride
-            let o1 = ((first + 1) % cap) * rstride
-            let o2 = ((first + 2) % cap) * rstride
-            let o3 = ((first + 3) % cap) * rstride
-            let o4 = ((first + 4) % cap) * rstride
-            let o5 = ((first + 5) % cap) * rstride
-            let wa = oy * vstride
-            let wb = (oy + 1) * vstride
-            if o0 <= rlim && o1 <= rlim && o2 <= rlim && o3 <= rlim && o4 <= rlim && o5 <= rlim && wb + 6 <= vw.len() {
-                let rview = ring.view_of()
-                let cur_slice = cur.view_of_mut()
-                let nxt_slice = nxt.view_of_mut()
-                vert_emit_6_2rows_opaque(
-                    rview[o0..o0 + rstride], rview[o1..o1 + rstride], rview[o2..o2 + rstride],
-                    rview[o3..o3 + rstride], rview[o4..o4 + rstride], rview[o5..o5 + rstride],
-                    vw[wa], vw[wa + 1], vw[wa + 2], vw[wa + 3], vw[wa + 4], vw[wa + 5],
-                    vw[wb], vw[wb + 1], vw[wb + 2], vw[wb + 3], vw[wb + 4], vw[wb + 5],
-                    ow, mut cur_slice, mut nxt_slice,
-                )
-                if oy >= y0 {
-                    if oy > 0 {
-                        on_row(oy, cur.view_of(), prev.view_of())
-                    } else {
-                        on_row(oy, cur.view_of(), prev.view_of()[0..0])
-                    }
-                }
-                if oy + 1 >= y0 {
-                    on_row(oy + 1, nxt.view_of(), cur.view_of())
-                }
-                std.mem.swap(mut prev, mut nxt)
-                oy += 2
-                continue
-            }
-        }
         for j in 0..n {
             offs[j] = ((first + j) % cap) * rstride
         }
         let cur_slice = cur.view_of_mut()
-        vert_emit_row(ring, offs, n, vw, oy * vstride, ow, plan.opaque, mut cur_slice)
+        vert_emit_row(ring, offs, n, vw, oy * plan.vtaps.stride, ow, plan.opaque, mut cur_slice)
         if oy >= y0 {
             if oy > 0 {
                 on_row(oy, cur.view_of(), prev.view_of())
@@ -1291,7 +1165,6 @@ pub fn Plan.render_rows_pairs(
             }
         }
         std.mem.swap(mut prev, mut cur)
-        oy += 1
     }
 }
 
