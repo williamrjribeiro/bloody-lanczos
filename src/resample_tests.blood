@@ -305,3 +305,34 @@ test "a 4 -> 8 step edge matches independently computed values" {
         }
     }
 }
+
+/// `n` premultiplied pixels mixing edge cases (alpha below, at and around 0.5, 0, 255, out of
+/// range; colour negative, above alpha, at rounding boundaries) with pseudo-random values.
+priv fn awkward_line(n: u64) -> Vec<f32> {
+    let edges: [f32; 16] = [0.0, -0.0, 0.25, 0.4999, 0.5, 0.50001, 1.0, 1.5, 2.5, 127.5, 128.0, 254.5, 255.0, 255.4, 300.0, -3.0]
+    let line = Vec.filled(n * 4, 0.0f32)
+    let s: u32 = 0x9e37_79b9
+    for i in 0..n * 4 {
+        s = s ^ (s << 13)
+        s = s ^ (s >> 17)
+        s = s ^ (s << 5)
+        let r = (s >> 8).to_f32() / 16_777_216.0
+        line[i] = if s % 5 == 0 { edges[(s >> 4).to_u64() % 16] } else { r * 300.0 - 20.0 }
+        if i % 4 == 3 && s % 7 == 0 {
+            line[i] = r * 1.2
+        }
+    }
+    line
+}
+
+test "the four-pixel unpremultiply path matches the one-pixel path exactly" {
+    let n: u64 = 4099
+    let line = awkward_line(n)
+    let fast = Vec.zeroed_u8(n * 4)
+    unpremultiply_row(line, n, mut fast, 0)
+    let slow = Vec.zeroed_u8(n * 4)
+    for x in 0..n {
+        unpremultiply_one(line, x, mut slow, x * 4)
+    }
+    assert fast == slow
+}
