@@ -336,3 +336,102 @@ test "the four-pixel unpremultiply path matches the one-pixel path exactly" {
     }
     assert fast == slow
 }
+
+// Known-value DOWNSCALE tests. They prove the kernel is widened by `scale` when shrinking
+// (support 3 * scale, argument (x - center + 0.5) / scale): an unscaled kernel gives very
+// different bytes for an impulse or an edge.
+//
+// Expected bytes come from a separate float64 Python model of the PLAN.md formula, for an
+// opaque grey image (R = G = B, A = 255, so premultiplication is the identity):
+//   scale = in/out, fs = max(scale, 1), support = 3 * fs; for output i: c = (i + 0.5) * scale,
+//   window [max(0, trunc(c - support + 0.5)), min(in, trunc(c + support + 0.5))),
+//   weight L((x - c + 0.5) / fs) normalised to sum 1, L(x) = sinc(x) sinc(x / 3) on [-3, 3);
+//   horizontal pass, clamp to [0, 255], vertical pass, then floor(clamp(v, 0, 255) + 0.5).
+// Pillow 13.0.0 `resize(.., LANCZOS)` gives exactly the same bytes for every case below.
+
+/// A `n` x 1 opaque grey row with value 255 where `x == at` (impulse) or `x >= at` (step).
+priv fn grey_row(n: u64, at: u64, step: bool) -> Vec<u8> {
+    let img = Vec.with_capacity<u8>(n * 4)
+    for x in 0..n {
+        let v: u8 = if x == at || (step && x > at) { 255 } else { 0 }
+        img.push(v)
+        img.push(v)
+        img.push(v)
+        img.push(255)
+    }
+    img
+}
+
+/// True when `img` is opaque grey with grey levels `want` (one per pixel, row-major).
+priv fn check_grey(img: [u8], want: [u8]) -> bool {
+    if img.len() != want.len() * 4 {
+        return false
+    }
+    for p in 0..want.len() {
+        let o = p * 4
+        if img[o] != want[p] || img[o + 1] != want[p] || img[o + 2] != want[p] || img[o + 3] != 255 {
+            return false
+        }
+    }
+    true
+}
+
+test "a 1-D impulse downscaled by 2, 3 and 5 matches the float64 model" {
+    // 30 pixels, 255 at x = 12. An unscaled kernel would give a 156 spike for /2, all
+    // zeros for /3 and a full 255 spike for /5; the widened kernel spreads and attenuates it.
+    let src = grey_row(30, 12, false)
+    let d2: Vec<u8> = [0, 0, 0, 1, 0, 35, 114, 0, 4, 0, 0, 0, 0, 0, 0]
+    let d3: Vec<u8> = [0, 1, 0, 32, 69, 0, 3, 0, 0, 0]
+    let d5: Vec<u8> = [0, 0, 51, 0, 0, 0]
+    assert check_grey(resize_rgba(src, 30, 1, 15, 1), d2)
+    assert check_grey(resize_rgba(src, 30, 1, 10, 1), d3)
+    assert check_grey(resize_rgba(src, 30, 1, 6, 1), d5)
+    // The same impulse as a column goes through the vertical pass only.
+    assert check_grey(resize_rgba(src, 1, 30, 1, 10), d3)
+}
+
+test "a 1-D step edge downscaled by 2, 3 and 5 matches the float64 model" {
+    // 30 pixels, 0 for x < 16 and 255 from x = 16. An unscaled kernel gives a hard edge
+    // (/3: 0 0 0 0 0 255 ..., /5: 0 0 0 255 255 255); the widened one rings over more pixels.
+    // (The step and impulse positions are chosen so no expected value is within 0.04 of a
+    // .5 rounding tie: a step at x = 15 makes /2 output 7 exactly 127.5.)
+    let src = grey_row(30, 16, true)
+    let d2: Vec<u8> = [0, 0, 0, 0, 0, 1, 0, 14, 241, 255, 254, 255, 255, 255, 255]
+    let d3: Vec<u8> = [0, 0, 0, 4, 0, 170, 255, 251, 255, 255]
+    let d5: Vec<u8> = [0, 1, 0, 200, 255, 252]
+    assert check_grey(resize_rgba(src, 30, 1, 15, 1), d2)
+    assert check_grey(resize_rgba(src, 30, 1, 10, 1), d3)
+    assert check_grey(resize_rgba(src, 30, 1, 6, 1), d5)
+    assert check_grey(resize_rgba(src, 1, 30, 1, 6), d5)
+}
+
+test "a 2-D impulse downscaled through both passes matches the float64 model" {
+    // 15 x 10 black opaque image with one white pixel at (7, 4), reduced to 8 x 5
+    // (scale 1.875 x 2), 5 x 3 (3 x 3.33) and 3 x 2 (5 x 5).
+    let src = Vec.with_capacity<u8>(15 * 10 * 4)
+    for y in 0..10u64 {
+        for x in 0..15u64 {
+            let v: u8 = if x == 7 && y == 4 { 255 } else { 0 }
+            src.push(v)
+            src.push(v)
+            src.push(v)
+            src.push(255)
+        }
+    }
+    let a: Vec<u8> = [
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 11, 11, 0, 0, 0,
+        0, 1, 0, 37, 37, 0, 1, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 1, 1, 0, 0, 0,
+    ]
+    let b: Vec<u8> = [
+        0, 0, 4, 0, 0,
+        0, 0, 24, 0, 0,
+        0, 0, 0, 0, 0,
+    ]
+    let c: Vec<u8> = [0, 8, 0, 0, 5, 0]
+    assert check_grey(resize_rgba(src, 15, 10, 8, 5), a)
+    assert check_grey(resize_rgba(src, 15, 10, 5, 3), b)
+    assert check_grey(resize_rgba(src, 15, 10, 3, 2), c)
+}
