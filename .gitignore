@@ -14,3 +14,4 @@
 /testdata/**/*_div[2-5].png
 /results/tmp/
 __pycache__/
+.claude/
