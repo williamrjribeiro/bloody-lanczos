@@ -622,7 +622,7 @@ priv fn DeflateScratch.new(mode: CompressMode) -> DeflateScratch {
         .Balanced => DeflateScratch {
             head: Vec.filled(32_768u64, 0u32),
             head3: Vec.filled(HASH_SIZE, 0u32),
-            prev: Vec.filled(32_768u64, 0u16),
+            prev: [],
             toks: Vec.filled(BLOCK_MAX_TOKENS + 8, 0u32),
         },
     }
@@ -632,79 +632,51 @@ const CHAIN_BLOCK_TOKENS: u64 = 12_288
 
 @inline(always)
 @overflow(wrap)
-priv fn hash4_15(w4: u32) -> u64 {
-    ((w4 * HASH_MUL) >> 17u32).to_u64() & 32_767u64
+priv fn ht4_slot(w4: u32) -> u64 {
+    ((((w4 * HASH_MUL) >> 19u32).to_u64() & 8_191u64) << 2u64) & 32_764u64
 }
 
 @inline(always)
 @overflow(wrap)
-priv fn chain_insert4(mut htbl: [u32], mut htbl3: [u32], mut prev: [u16], data: [u8], pos: u64) -> u64 {
+priv fn ht4_insert(mut htbl: [u32], mut htbl3: [u32], data: [u8], pos: u64) {
     let w = std.bytes.load_u32_le(data, pos)
-    let h = hash4_15(w)
-    let old = htbl[h].to_u64()
-    htbl[h] = (pos + 1).to_u32()
-    let delta: u64 = if old > 0 && pos + 1 > old { pos + 1 - old } else { 0 }
-    prev[pos & 32_767u64] = if delta > 0 && delta <= WINDOW { delta.to_u16() } else { 0u16 }
+    let s = ht4_slot(w)
+    htbl[s + 3] = htbl[s + 2]
+    htbl[s + 2] = htbl[s + 1]
+    htbl[s + 1] = htbl[s]
+    htbl[s] = (pos + 1).to_u32()
     htbl3[hash3(w)] = (pos + 1).to_u32()
-    old
 }
 
-/// Walks the 4-byte `u16`-delta hash chain starting at `head_pos` (`pos + 1`) looking for a
-/// match strictly longer than `best_in`, falling back to a 1-entry 3-byte hash probe when
-/// `best_in < 3` and no 4-byte match is found.
-/// Uses zlib's 2-byte end-of-match reject (`load_u16_le` at `best_len - 1`) and `good_len`
-/// depth reduction so deeper chains stay fast on repetitive filtered PNG streams.
+/// Probes one candidate position `cand_p1` (`pos + 1`) from an inline 4-way bucket.
 @inline(always)
 @overflow(wrap)
-priv fn chain_find_match4(
-    data: [u8], at: u64, n: u64, w4: u32,
-    head_pos: u64, prev: [u16], h3_pos: u64,
-    best_in: u64, best_dist_in: u64, max_depth: u64, nice_len: u64,
-) -> (u64, u64) {
-    let max_l = std.num.min<u64>(MAX_MATCH, n - at)
-    let best_len = best_in
-    let best_dist = best_dist_in
-    if head_pos > 0 && best_len < max_l {
-        let end_w = std.bytes.load_u16_le(data, at + best_len - 1)
-        let cand = head_pos - 1
+priv fn ht4_probe(
+    data: [u8], at: u64, w4: u32, max_l: u64, cand_p1: u64,
+    mut best_len: u64, mut best_dist: u64, mut end_w: u16,
+) {
+    if cand_p1 > 0 && at >= cand_p1 {
+        let cand = cand_p1 - 1
         let dist = at - cand
-        let steps: u64 = 0
-        let limit = max_depth
-        while dist > 0 && dist <= WINDOW && steps < limit {
-            if std.bytes.load_u16_le(data, cand + best_len - 1) == end_w
-                && std.bytes.load_u32_le(data, cand) == w4
-            {
-                let l = match_len_simd(data, at, cand, max_l)
-                if l > best_len {
-                    best_len = l
-                    best_dist = dist
-                    if best_len >= nice_len || best_len >= max_l { break }
+        if dist <= WINDOW
+            && std.bytes.load_u16_le(data, cand + best_len - 1) == end_w
+            && std.bytes.load_u32_le(data, cand) == w4
+        {
+            let l = match_len_simd(data, at, cand, max_l)
+            if l > best_len {
+                best_len = l
+                best_dist = dist
+                if best_len < max_l {
                     end_w = std.bytes.load_u16_le(data, at + best_len - 1)
-                    if best_len >= 12 && limit > (max_depth >> 1) {
-                        limit = max_depth >> 1
-                    }
                 }
             }
-            let delta = prev[cand & 32_767u64].to_u64()
-            if delta == 0 || delta > cand { break }
-            cand -= delta
-            dist += delta
-            steps += 1
         }
     }
-    if best_len < 3 && h3_pos > 0 && at >= h3_pos - 1 {
-        let c3 = h3_pos - 1
-        let d3 = at - c3
-        if d3 > 0 && d3 <= WINDOW && (std.bytes.load_u32_le(data, c3) & 0x00ff_ffffu32) == (w4 & 0x00ff_ffffu32) {
-            return (3u64, d3)
-        }
-    }
-    if best_dist == 0 { return (0u64, 0u64) }
-    (best_len, best_dist)
 }
 
-/// Stronger L2-resident 4-byte hash-chain + O(1) 3-byte hash + full zlib-style lazy DEFLATE.
-/// Recovers zlib-L6 / `b581f39`-class compression ratios while running fully in parallel across stripes.
+/// Cache-line-local 4-way inline-bucket hash-table matchfinder (inspired by libdeflate `ht_matchfinder`)
+/// paired with a full-window 3-byte hash probe and 1-step lazy matching. Eliminates the separate
+/// `prev` chain array and pointer-chasing loads.
 @overflow(wrap)
 priv fn deflate_chunk_chain_into(
     data: [u8], is_last_block: bool, first_chunk: bool, mut sc: DeflateScratch, mut bw: BitsOut, mut out: Vec<u8>,
@@ -720,9 +692,8 @@ priv fn deflate_chunk_chain_into(
     }
     let htbl = sc.head.view_of_mut()
     let htbl3 = sc.head3.view_of_mut()
-    let prev = sc.prev.view_of_mut()
     let tbuf = sc.toks.view_of_mut()
-    if htbl.len() < 32_768 || htbl3.len() < 16_384 || prev.len() < 32_768 || tbuf.len() < CHAIN_BLOCK_TOKENS + 8 {
+    if htbl.len() < 32_768 || htbl3.len() < 16_384 || tbuf.len() < CHAIN_BLOCK_TOKENS + 8 {
         emit_stored_span(mut bw, mut out, data, 0, n, is_last_block)
         return
     }
@@ -734,8 +705,7 @@ priv fn deflate_chunk_chain_into(
     let lit_freq = [0u32; 286]
     let dist_freq = [0u32; 30]
 
-    let max_depth: u64 = 6
-    let max_lazy: u64 = 8
+    let max_lazy: u64 = 12
     let nice_len: u64 = 64
     let max_insert: u64 = 16
 
@@ -743,11 +713,9 @@ priv fn deflate_chunk_chain_into(
     let block_start: u64 = 0
     let nt: u64 = 0
     let safe_end = n - 4
-    let prev_len: u64 = 0
-    let prev_dist: u64 = 0
 
     while at < n {
-        if nt >= CHAIN_BLOCK_TOKENS && prev_len == 0 && n - at >= 4_096 {
+        if nt >= CHAIN_BLOCK_TOKENS && n - at >= 4_096 {
             emit_dynamic_block(mut bw, mut out, data, block_start, at, tbuf, nt, mut lit_freq, dist_freq, false)
             block_start = at
             nt = 0
@@ -755,17 +723,6 @@ priv fn deflate_chunk_chain_into(
             for i in 0..30u64 { dist_freq[i] = 0u32 }
         }
         if at >= safe_end {
-            if prev_len >= 3 {
-                let lc = LEN_CODE[prev_len].to_u64()
-                let dc = dist_sym(prev_dist)
-                tbuf[nt] = 0x8000_0000u32 | ((prev_len - 3).to_u32() << 15u32) | (prev_dist - 1).to_u32()
-                lit_freq[257 + lc] += 1u32
-                dist_freq[dc] += 1u32
-                nt += 1
-                at = (at - 1) + prev_len
-                prev_len = 0
-                continue
-            }
             let b = data[at].to_u64()
             tbuf[nt] = b.to_u32()
             lit_freq[b] += 1u32
@@ -775,154 +732,127 @@ priv fn deflate_chunk_chain_into(
         }
 
         let w4 = std.bytes.load_u32_le(data, at)
-        // Fast AVX2 RLE check: short-circuit long runs (>= nice_len), otherwise seed the chain
-        // search so a longer row-above match can still beat a short zero run.
-        let rle_len: u64 = 0
+        let max_l = std.num.min<u64>(MAX_MATCH, n - at)
+        let best_len: u64 = 2
+        let best_dist: u64 = 0
+
         if at > 0 {
             let prev_b = data[at - 1]
             if w4 == prev_b.to_u32() * 0x0101_0101u32 {
-                let max_l = std.num.min<u64>(MAX_MATCH, n - at)
-                rle_len = rle_len_simd(data, at, prev_b, max_l)
-                if prev_len == 0 && (rle_len >= nice_len || rle_len == max_l) {
+                let rle_len = rle_len_simd(data, at, prev_b, max_l)
+                if rle_len >= nice_len || rle_len == max_l {
                     let lc = LEN_CODE[rle_len].to_u64()
                     tbuf[nt] = 0x8000_0000u32 | ((rle_len - 3).to_u32() << 15u32)
                     lit_freq[257 + lc] += 1u32
                     dist_freq[0] += 1u32
                     nt += 1
-                    let _ = chain_insert4(mut htbl, mut htbl3, mut prev, data, at)
+                    ht4_insert(mut htbl, mut htbl3, data, at)
                     at += rle_len
                     if at < safe_end {
-                        let _ = chain_insert4(mut htbl, mut htbl3, mut prev, data, at - 1)
+                        ht4_insert(mut htbl, mut htbl3, data, at - 1)
                     }
                     continue
                 }
+                if rle_len >= 4 {
+                    best_len = rle_len
+                    best_dist = 1
+                }
             }
         }
 
-        let h4 = hash4_15(w4)
-        let head_pos = htbl[h4].to_u64()
-        htbl[h4] = (at + 1).to_u32()
-        let delta0: u64 = if head_pos > 0 && at + 1 > head_pos { at + 1 - head_pos } else { 0 }
-        prev[at & 32_767u64] = if delta0 > 0 && delta0 <= WINDOW { delta0.to_u16() } else { 0u16 }
+        let s = ht4_slot(w4)
+        let p0 = htbl[s].to_u64()
+        let p1 = htbl[s + 1].to_u64()
+        let p2 = htbl[s + 2].to_u64()
+        let p3 = htbl[s + 3].to_u64()
+        htbl[s + 3] = p2.to_u32()
+        htbl[s + 2] = p1.to_u32()
+        htbl[s + 1] = p0.to_u32()
+        htbl[s] = (at + 1).to_u32()
         let h3 = hash3(w4)
-        let h3_pos = htbl3[h3].to_u64()
+        let q3 = htbl3[h3].to_u64()
         htbl3[h3] = (at + 1).to_u32()
 
-        if prev_len == 0 {
-            let seed_l: u64 = if rle_len >= 4 { rle_len } else { 2 }
-            let seed_d: u64 = if rle_len >= 4 { 1 } else { 0 }
-            let (mlen, mdist) = chain_find_match4(
-                data, at, n, w4, head_pos, prev, h3_pos, seed_l, seed_d, max_depth, nice_len,
-            )
-            if mlen >= 3 {
-                if mlen >= max_lazy || at + 1 >= safe_end {
-                    let lc = LEN_CODE[mlen].to_u64()
-                    let dc = dist_sym(mdist)
-                    tbuf[nt] = 0x8000_0000u32 | ((mlen - 3).to_u32() << 15u32) | (mdist - 1).to_u32()
-                    lit_freq[257 + lc] += 1u32
-                    dist_freq[dc] += 1u32
-                    nt += 1
-                    let next_at = at + mlen
-                    let ins_lim = std.num.min<u64>(next_at, safe_end)
-                    if mlen <= max_insert {
-                        let k = at + 1
-                        while k < ins_lim {
-                            let _ = chain_insert4(mut htbl, mut htbl3, mut prev, data, k)
-                            k += 1
-                        }
-                    } else if ins_lim > at + 2 {
-                        let _ = chain_insert4(mut htbl, mut htbl3, mut prev, data, ins_lim - 1)
-                    }
-                    at = next_at
-                } else {
-                    prev_len = mlen
-                    prev_dist = mdist
-                    at += 1
-                }
-            } else {
-                let b = data[at].to_u64()
-                tbuf[nt] = b.to_u32()
-                lit_freq[b] += 1u32
-                nt += 1
-                at += 1
+        if best_len < max_l {
+            let end_w = std.bytes.load_u16_le(data, at + best_len - 1)
+            ht4_probe(data, at, w4, max_l, p0, mut best_len, mut best_dist, mut end_w)
+            if best_len < nice_len && best_len < max_l {
+                ht4_probe(data, at, w4, max_l, p1, mut best_len, mut best_dist, mut end_w)
             }
-        } else {
-            // Lazy check at `at` against pending match `(prev_len, prev_dist)` at `at - 1`.
-            let lazy_depth = if prev_len >= 8 { max_depth >> 2 } else { max_depth >> 1 }
-            let seed_l: u64 = if rle_len > prev_len { rle_len } else { prev_len }
-            let seed_d: u64 = if rle_len > prev_len { 1 } else { 0 }
-            let (mlen, mdist) = chain_find_match4(
-                data, at, n, w4, head_pos, prev, 0u64, seed_l, seed_d, lazy_depth, nice_len,
-            )
-            if mlen > prev_len {
-                // Better match at `at`: emit literal for `at - 1` and adopt new pending match.
-                let lb = data[at - 1].to_u64()
-                tbuf[nt] = lb.to_u32()
-                lit_freq[lb] += 1u32
-                nt += 1
-                if nt >= CHAIN_BLOCK_TOKENS && n - at >= 4_096 {
-                    emit_dynamic_block(mut bw, mut out, data, block_start, at, tbuf, nt, mut lit_freq, dist_freq, false)
-                    block_start = at
-                    nt = 0
-                    for i in 0..286u64 { lit_freq[i] = 0u32 }
-                    for i in 0..30u64 { dist_freq[i] = 0u32 }
-                }
-                if mlen >= max_lazy || at + 1 >= safe_end {
-                    let lc = LEN_CODE[mlen].to_u64()
-                    let dc = dist_sym(mdist)
-                    tbuf[nt] = 0x8000_0000u32 | ((mlen - 3).to_u32() << 15u32) | (mdist - 1).to_u32()
-                    lit_freq[257 + lc] += 1u32
-                    dist_freq[dc] += 1u32
-                    nt += 1
-                    let next_at = at + mlen
-                    let ins_lim = std.num.min<u64>(next_at, safe_end)
-                    if mlen <= max_insert {
-                        let k = at + 1
-                        while k < ins_lim {
-                            let _ = chain_insert4(mut htbl, mut htbl3, mut prev, data, k)
-                            k += 1
-                        }
-                    } else if ins_lim > at + 2 {
-                        let _ = chain_insert4(mut htbl, mut htbl3, mut prev, data, ins_lim - 1)
-                    }
-                    prev_len = 0
-                    at = next_at
-                } else {
-                    prev_len = mlen
-                    prev_dist = mdist
-                    at += 1
-                }
-            } else {
-                // Keep pending match `(prev_len, prev_dist)` starting at `at - 1`.
-                let lc = LEN_CODE[prev_len].to_u64()
-                let dc = dist_sym(prev_dist)
-                tbuf[nt] = 0x8000_0000u32 | ((prev_len - 3).to_u32() << 15u32) | (prev_dist - 1).to_u32()
-                lit_freq[257 + lc] += 1u32
-                dist_freq[dc] += 1u32
-                nt += 1
-                let next_at = (at - 1) + prev_len
-                let ins_lim = std.num.min<u64>(next_at, safe_end)
-                if prev_len <= max_insert {
-                    let k = at + 1
-                    while k < ins_lim {
-                        let _ = chain_insert4(mut htbl, mut htbl3, mut prev, data, k)
-                        k += 1
-                    }
-                } else if ins_lim > at + 2 {
-                    let _ = chain_insert4(mut htbl, mut htbl3, mut prev, data, ins_lim - 1)
-                }
-                prev_len = 0
-                at = next_at
+            if best_len < nice_len && best_len < max_l {
+                ht4_probe(data, at, w4, max_l, p2, mut best_len, mut best_dist, mut end_w)
+            }
+            if best_len < nice_len && best_len < max_l {
+                ht4_probe(data, at, w4, max_l, p3, mut best_len, mut best_dist, mut end_w)
             }
         }
-    }
-    if prev_len >= 3 {
-        let lc = LEN_CODE[prev_len].to_u64()
-        let dc = dist_sym(prev_dist)
-        tbuf[nt] = 0x8000_0000u32 | ((prev_len - 3).to_u32() << 15u32) | (prev_dist - 1).to_u32()
-        lit_freq[257 + lc] += 1u32
-        dist_freq[dc] += 1u32
-        nt += 1
+        if best_dist == 0 && q3 > 0 && at >= q3 {
+            let c3 = q3 - 1
+            let d3 = at - c3
+            if d3 <= WINDOW && (std.bytes.load_u32_le(data, c3) & 0x00ff_ffffu32) == (w4 & 0x00ff_ffffu32) {
+                best_len = 3
+                best_dist = d3
+            }
+        }
+
+        if best_dist > 0 {
+            // 1-step lazy check against top 2 bucket entries at `at + 1`.
+            if best_len < max_lazy && at + 1 < safe_end {
+                let at1 = at + 1
+                let wn = std.bytes.load_u32_le(data, at1)
+                let sn = ht4_slot(wn)
+                let q0 = htbl[sn].to_u64()
+                let q1 = htbl[sn + 1].to_u64()
+                let max_l2 = std.num.min<u64>(MAX_MATCH, n - at1)
+                let l2 = best_len
+                let d2: u64 = 0
+                if l2 < max_l2 {
+                    let ew2 = std.bytes.load_u16_le(data, at1 + l2 - 1)
+                    ht4_probe(data, at1, wn, max_l2, q0, mut l2, mut d2, mut ew2)
+                    if l2 < nice_len && l2 < max_l2 {
+                        ht4_probe(data, at1, wn, max_l2, q1, mut l2, mut d2, mut ew2)
+                    }
+                }
+                if d2 > 0 && l2 > best_len {
+                    let lb = data[at].to_u64()
+                    tbuf[nt] = lb.to_u32()
+                    lit_freq[lb] += 1u32
+                    nt += 1
+                    htbl[sn + 3] = htbl[sn + 2]
+                    htbl[sn + 2] = q1.to_u32()
+                    htbl[sn + 1] = q0.to_u32()
+                    htbl[sn] = (at1 + 1).to_u32()
+                    htbl3[hash3(wn)] = (at1 + 1).to_u32()
+                    at = at1
+                    best_len = l2
+                    best_dist = d2
+                }
+            }
+            let lc = LEN_CODE[best_len].to_u64()
+            let dc = dist_sym(best_dist)
+            tbuf[nt] = 0x8000_0000u32 | ((best_len - 3).to_u32() << 15u32) | (best_dist - 1).to_u32()
+            lit_freq[257 + lc] += 1u32
+            dist_freq[dc] += 1u32
+            nt += 1
+            let next_at = at + best_len
+            let ins_lim = std.num.min<u64>(next_at, safe_end)
+            if best_len <= max_insert {
+                let k = at + 1
+                while k < ins_lim {
+                    ht4_insert(mut htbl, mut htbl3, data, k)
+                    k += 1
+                }
+            } else if ins_lim > at + 2 {
+                ht4_insert(mut htbl, mut htbl3, data, ins_lim - 1)
+            }
+            at = next_at
+        } else {
+            let b = data[at].to_u64()
+            tbuf[nt] = b.to_u32()
+            lit_freq[b] += 1u32
+            nt += 1
+            at += 1
+        }
     }
 
     emit_dynamic_block(mut bw, mut out, data, block_start, n, tbuf, nt, mut lit_freq, dist_freq, is_last_block)
