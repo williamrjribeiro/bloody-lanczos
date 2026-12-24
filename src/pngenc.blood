@@ -1,0 +1,929 @@
+/// Parallel PNG encoder: striped SIMD row filtering + parallel RFC 1951 DEFLATE
+/// with sync-flush stitching, associative Adler-32 combination, and single-allocation framing.
+///
+/// Each horizontal stripe of rows is filtered (using `image.png.filter_row_hint` +
+/// `try_same_row_tag`), checksummed (`std.compress.deflate.adler32`), and compressed
+/// independently into a valid RFC 1951 DEFLATE byte stream. Non-final stripes end with an
+/// empty stored sync-flush block (`BFINAL=0`, `BTYPE=00`, byte-aligned, `00 00 ff ff`),
+/// allowing all cores to compress concurrently and concatenate their byte streams with
+/// zero bit-shifting on the main thread.
+namespace blood_lanczos.pngenc
+
+const ADLER_MOD: u64 = 65_521
+const WINDOW: u64 = 32_768
+const MAX_MATCH: u64 = 258
+const BLOCK_MAX_TOKENS: u64 = 32_768
+const HASH_BITS: u64 = 14
+const HASH_SIZE: u64 = 16_384
+const HASH_MASK: u64 = HASH_SIZE - 1
+const HASH_MUL: u32 = 0x1e35_a7bd
+
+const LEN_BASE: [u16; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10,
+    11, 13, 15, 17, 19, 23, 27, 31,
+    35, 43, 51, 59, 67, 83, 99, 115,
+    131, 163, 195, 227, 258,
+]
+
+const LEN_EXTRA: [u8; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0,
+    1, 1, 1, 1, 2, 2, 2, 2,
+    3, 3, 3, 3, 4, 4, 4, 4,
+    5, 5, 5, 5, 0,
+]
+
+const DIST_BASE: [u16; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13,
+    17, 25, 33, 49, 65, 97, 129, 193,
+    257, 385, 513, 769, 1025, 1537, 2049, 3073,
+    4097, 6145, 8193, 12289, 16385, 24577,
+]
+
+const DIST_EXTRA: [u8; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2,
+    3, 3, 4, 4, 5, 5, 6, 6,
+    7, 7, 8, 8, 9, 9, 10, 10,
+    11, 11, 12, 12, 13, 13,
+]
+
+const CL_ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+priv fn build_len_code() -> [u8; 259] {
+    let t = [0u8; 259]
+    for code in 0..29u64 {
+        let base = LEN_BASE[code].to_u64()
+        let next = if code + 1 < 29 { LEN_BASE[code + 1].to_u64() } else { 259 }
+        for l in base..next {
+            t[l] = code.to_u8()
+        }
+    }
+    t
+}
+
+const LEN_CODE: [u8; 259] = build_len_code()
+
+priv fn build_dist_code() -> [u8; 512] {
+    let t = [0u8; 512]
+    for code in 0..16u64 {
+        let base = DIST_BASE[code].to_u64() - 1
+        let next = DIST_BASE[code + 1].to_u64() - 1
+        for d in base..next {
+            t[d] = code.to_u8()
+        }
+    }
+    for code in 16..30u64 {
+        let base = (DIST_BASE[code].to_u64() - 1) >> 7
+        let next = if code + 1 < 30 { (DIST_BASE[code + 1].to_u64() - 1) >> 7 } else { 256 }
+        for d in base..next {
+            t[256 + d] = code.to_u8()
+        }
+    }
+    t
+}
+
+const DIST_CODE: [u8; 512] = build_dist_code()
+
+@inline(always)
+@overflow(wrap)
+priv fn dist_sym(dist: u64) -> u64 {
+    let back = (dist - 1) & 0x7fff
+    let idx = if back < 256 { back } else { 256 + (back >> 7) }
+    DIST_CODE[idx & 511].to_u64()
+}
+
+/// Combines two RFC 1950 Adler-32 checksums: `adler32(a ++ b) == adler32_combine(adler32(a), adler32(b), b.len())`.
+pub fn adler32_combine(adler1: u32, adler2: u32, len2: u64) -> u32 {
+    let rem = len2 % ADLER_MOD
+    let sum1 = (adler1 & 0xffffu32).to_u64()
+    let sum2 = (rem * sum1) % ADLER_MOD
+    sum1 += (adler2 & 0xffffu32).to_u64() + ADLER_MOD - 1
+    sum2 += ((adler1 >> 16) & 0xffffu32).to_u64() + ((adler2 >> 16) & 0xffffu32).to_u64() + ADLER_MOD - rem
+    if sum1 >= ADLER_MOD { sum1 -= ADLER_MOD }
+    if sum1 >= ADLER_MOD { sum1 -= ADLER_MOD }
+    if sum2 >= (ADLER_MOD << 1) { sum2 -= ADLER_MOD << 1 }
+    if sum2 >= ADLER_MOD { sum2 -= ADLER_MOD }
+    ((sum2 << 16) | sum1).to_u32()
+}
+
+// --------------------- Fast LSB-first bit writer ---------------------
+
+@derive(Copy)
+priv struct BitsOut {
+    acc: u64
+    nb: u64
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn put_bits(mut bw: BitsOut, mut out: Vec<u8>, val: u64, n: u64) {
+    bw.acc |= val << (bw.nb & 63)
+    bw.nb += n
+    while bw.nb >= 8 {
+        out.push(bw.acc.to_u8())
+        bw.acc >>= 8
+        bw.nb -= 8
+    }
+}
+
+/// Writes `val` (`n <= 48` bits) into a pre-sized slice `dst` at `pos` via one 64-bit store.
+@inline(always)
+@overflow(wrap)
+priv fn fast_put_slice(mut acc: u64, mut nb: u64, mut pos: u64, mut dst: [u8], val: u64, n: u64) {
+    let v = acc | (val << (nb & 63))
+    let tot = nb + n
+    std.bytes.store_u64_le_slice(mut dst, pos, v)
+    let flush = tot & 56
+    pos += tot >> 3
+    acc = v >> flush
+    nb = tot & 7
+}
+
+priv fn align_bits(mut bw: BitsOut, mut out: Vec<u8>) {
+    if bw.nb > 0 {
+        out.push(bw.acc.to_u8())
+        bw.acc = 0
+        bw.nb = 0
+    }
+}
+
+/// Emits a non-final empty stored block (`BFINAL=0, BTYPE=00`, byte-align, `00 00 ff ff`)
+/// so the output ends cleanly on a byte boundary for parallel stripe concatenation.
+priv fn emit_sync_flush(mut bw: BitsOut, mut out: Vec<u8>) {
+    put_bits(mut bw, mut out, 0u64, 3u64)
+    align_bits(mut bw, mut out)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0xffu8)
+    out.push(0xffu8)
+}
+
+// --------------------- Canonical length-limited Huffman ---------------------
+
+/// Builds canonical Huffman code lengths (`<= max_bits`) for `freqs[0..n]` into `lens[0..n]`.
+@overflow(wrap)
+priv fn build_huff_lengths(freqs: [u32], n: u64, max_bits: u64, mut lens: [u8]) {
+    for i in 0..n { lens[i] = 0u8 }
+    let leaves = [0u16; 288]
+    let w = [0u32; 576]
+    let parent = [0u16; 576]
+    let depth = [0u8; 576]
+    let count: u64 = 0
+    for s in 0..n {
+        let f = freqs[s]
+        if f > 0u32 {
+            leaves[count] = s.to_u16()
+            w[count] = f
+            count += 1
+        }
+    }
+    if count == 0 {
+        lens[0] = 1u8
+        return
+    }
+    if count == 1 {
+        lens[leaves[0].to_u64()] = 1u8
+        return
+    }
+    // Insertion sort `leaves[0..count]` by ascending weight (n <= 286, typically < 150 active).
+    for i in 1..count {
+        let sym = leaves[i]
+        let wt = w[i]
+        let j = i
+        while j > 0 && w[j - 1] > wt {
+            leaves[j] = leaves[j - 1]
+            w[j] = w[j - 1]
+            j -= 1
+        }
+        leaves[j] = sym
+        w[j] = wt
+    }
+    // Two-queue O(count) Huffman tree merge.
+    let leaf_i: u64 = 0
+    let int_lo: u64 = count
+    let int_hi: u64 = count
+    for _ in 0..count - 1 {
+        let a: u64 = if leaf_i < count && (int_lo == int_hi || w[leaf_i] <= w[int_lo]) {
+            let r = leaf_i; leaf_i += 1; r
+        } else {
+            let r = int_lo; int_lo += 1; r
+        }
+        let b: u64 = if leaf_i < count && (int_lo == int_hi || w[leaf_i] <= w[int_lo]) {
+            let r = leaf_i; leaf_i += 1; r
+        } else {
+            let r = int_lo; int_lo += 1; r
+        }
+        parent[a] = int_hi.to_u16()
+        parent[b] = int_hi.to_u16()
+        w[int_hi] = w[a] + w[b]
+        parent[int_hi] = 0u16
+        int_hi += 1
+    }
+    let root = int_hi - 1
+    depth[root] = 0u8
+    let cur = root
+    while cur > count {
+        cur -= 1
+        depth[cur] = depth[parent[cur].to_u64()] + 1u8
+    }
+    let bl = [0u16; 16]
+    let overflow = false
+    for i in 0..count {
+        let d = (depth[parent[i].to_u64()] + 1u8).to_u64()
+        if d > max_bits {
+            bl[max_bits & 15] += 1u16
+            overflow = true
+        } else {
+            bl[d & 15] += 1u16
+        }
+        lens[leaves[i].to_u64()] = if d > max_bits { max_bits.to_u8() } else { d.to_u8() }
+    }
+    if !overflow { return }
+    // Kraft-inequality repair when any code exceeded `max_bits`.
+    let target = 1u64 << (max_bits & 63)
+    let kraft: u64 = 0
+    for bits in 1..max_bits + 1 {
+        kraft += bl[bits & 15].to_u64() << ((max_bits - bits) & 63)
+    }
+    while kraft > target {
+        let bits = max_bits - 1
+        while bits > 0 && bl[bits & 15] == 0u16 { bits -= 1 }
+        if bits == 0 || bl[max_bits & 15] == 0u16 { break }
+        bl[bits & 15] -= 1u16
+        bl[(bits + 1) & 15] += 2u16
+        bl[max_bits & 15] -= 1u16
+        kraft -= 1
+    }
+    // Reassign lengths from longest to shortest matching ascending frequency order in `leaves`.
+    let idx: u64 = 0
+    let bits = max_bits
+    while bits > 0 {
+        let c = bl[bits & 15].to_u64()
+        for _ in 0..c {
+            if idx < count {
+                lens[leaves[idx].to_u64()] = bits.to_u8()
+                idx += 1
+            }
+        }
+        bits -= 1
+    }
+}
+
+/// Builds LSB-first packed codes `(rev_code << 5) | len` from canonical `lens[0..n]`.
+@overflow(wrap)
+priv fn build_huff_codes(lens: [u8], n: u64, mut codes: [u32]) {
+    let bl = [0u32; 16]
+    for i in 0..n {
+        let l = lens[i].to_u64()
+        if l > 0 && l < 16 { bl[l] += 1u32 }
+    }
+    let next = [0u32; 16]
+    let code: u32 = 0u32
+    for bits in 1..16u64 {
+        code = (code + bl[bits - 1]) << 1u32
+        next[bits] = code
+    }
+    for i in 0..n {
+        let l = lens[i].to_u64()
+        if l > 0 && l < 16 {
+            let c = next[l]
+            next[l] = c + 1u32
+            let rev = std.compress.deflate.reverse_bits(c, l)
+            codes[i] = (rev << 5u32) | l.to_u32()
+        } else {
+            codes[i] = 0u32
+        }
+    }
+}
+
+// --------------------- Fast SIMD LZ77 + Dynamic Huffman block encoder ---------------------
+
+@inline(always)
+@overflow(wrap)
+priv fn hash4(data: [u8], at: u64) -> u64 {
+    ((std.bytes.load_u32_le(data, at) * HASH_MUL) >> (32 - HASH_BITS).to_u32()).to_u64() & HASH_MASK
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hash3(w4: u32) -> u64 {
+    (((w4 & 0x00ff_ffffu32) * HASH_MUL) >> (32 - HASH_BITS).to_u32()).to_u64() & HASH_MASK
+}
+
+/// Extends a match starting at `a` and `b` up to `max_len` bytes using 32-byte AVX2 comparisons.
+@inline(always)
+@overflow(wrap)
+priv fn match_len_simd(data: [u8], a: u64, b: u64, max_len: u64) -> u64 {
+    let l: u64 = 0
+    if max_len >= 32 {
+        let lim = max_len - 32
+        while l <= lim {
+            let mm = (std.simd.u8x32.load(data, a + l) != std.simd.u8x32.load(data, b + l)).bitmask()
+            if mm != 0u32 {
+                return l + mm.trailing_zeros().to_u64()
+            }
+            l += 32
+        }
+    }
+    while l + 8 <= max_len {
+        let diff = std.bytes.load_u64_le(data, a + l) ^ std.bytes.load_u64_le(data, b + l)
+        if diff != 0u64 {
+            return l + (diff.trailing_zeros() >> 3)
+        }
+        l += 8
+    }
+    while l < max_len && data[a + l] == data[b + l] {
+        l += 1
+    }
+    l
+}
+
+/// Extends a distance-1 RLE run of byte `val` starting at `data[at ..]` up to `max_len` bytes.
+@inline(always)
+@overflow(wrap)
+priv fn rle_len_simd(data: [u8], at: u64, val: u8, max_len: u64) -> u64 {
+    let l: u64 = 0
+    let target = std.simd.u8x32.splat(val)
+    if max_len >= 32 {
+        let lim = max_len - 32
+        while l <= lim {
+            let mm = (std.simd.u8x32.load(data, at + l) != target).bitmask()
+            if mm != 0u32 {
+                return l + mm.trailing_zeros().to_u64()
+            }
+            l += 32
+        }
+    }
+    while l < max_len && data[at + l] == val {
+        l += 1
+    }
+    l
+}
+
+/// Emits one stored block (`<= 65,535` bytes) or sequence of stored blocks.
+priv fn emit_stored_span(mut bw: BitsOut, mut out: Vec<u8>, data: [u8], from: u64, to: u64, last: bool) {
+    let at = from
+    while at < to || (from == to && at == from) {
+        let rem = to - at
+        let take = std.num.min<u64>(rem, 65_535u64)
+        let is_end = at + take == to
+        let hdr: u64 = if last && is_end { 1u64 } else { 0u64 }
+        put_bits(mut bw, mut out, hdr, 3u64)
+        align_bits(mut bw, mut out)
+        let len16 = take.to_u32()
+        let nlen16 = (~len16) & 0xffffu32
+        out.push((len16 & 255u32).to_u8())
+        out.push(((len16 >> 8) & 255u32).to_u8())
+        out.push((nlen16 & 255u32).to_u8())
+        out.push(((nlen16 >> 8) & 255u32).to_u8())
+        if take > 0 {
+            out.push_bytes(data[at..at + take])
+        }
+        at += take
+        if take == 0 { break }
+    }
+}
+
+/// Emits one Dynamic Huffman block for `toks[0..nt]` (falling back to Stored if smaller).
+/// Token encoding:
+/// - literal `b`: `b` (`0..=255`)
+/// - match `(len, dist)`: `0x8000_0000 | ((len - 3) << 15) | (dist - 1)`
+@overflow(wrap)
+priv fn emit_dynamic_block(
+    mut bw: BitsOut, mut out: Vec<u8>,
+    data: [u8], block_start: u64, block_end: u64,
+    toks: [u32], nt: u64,
+    mut lit_freq: [u32; 286], dist_freq: [u32; 30],
+    last: bool,
+) {
+    let raw_len = block_end - block_start
+    if raw_len == 0 {
+        emit_stored_span(mut bw, mut out, data, block_start, block_end, last)
+        return
+    }
+    lit_freq[256] = 1u32
+    let lit_lens = [0u8; 286]
+    let dist_lens = [0u8; 30]
+    build_huff_lengths(lit_freq, 286, 15, mut lit_lens)
+    build_huff_lengths(dist_freq, 30, 15, mut dist_lens)
+
+    let hlit: u64 = 286
+    while hlit > 257 && lit_lens[hlit - 1] == 0u8 { hlit -= 1 }
+    let hdist: u64 = 30
+    while hdist > 1 && dist_lens[hdist - 1] == 0u8 { hdist -= 1 }
+
+    // RLE-encode `lit_lens[0..hlit] ++ dist_lens[0..hdist]`.
+    let all_lens = [0u8; 316]
+    for i in 0..hlit { all_lens[i] = lit_lens[i] }
+    for i in 0..hdist { all_lens[hlit + i] = dist_lens[i] }
+    let total_lens = hlit + hdist
+
+    let rle_sym = [0u8; 320]
+    let rle_ext = [0u8; 320]
+    let rle_n: u64 = 0
+    let cl_freq = [0u32; 19]
+    let ri: u64 = 0
+    while ri < total_lens {
+        let v = all_lens[ri]
+        let run: u64 = 1
+        while ri + run < total_lens && all_lens[ri + run] == v { run += 1 }
+        if v == 0u8 {
+            let rem = run
+            while rem >= 11 {
+                let take = if rem > 138 { 138u64 } else { rem }
+                rle_sym[rle_n] = 18u8
+                rle_ext[rle_n] = (take - 11).to_u8()
+                cl_freq[18] += 1u32
+                rle_n += 1
+                rem -= take
+            }
+            if rem >= 3 {
+                rle_sym[rle_n] = 17u8
+                rle_ext[rle_n] = (rem - 3).to_u8()
+                cl_freq[17] += 1u32
+                rle_n += 1
+                rem = 0
+            }
+            while rem > 0 {
+                rle_sym[rle_n] = 0u8
+                rle_ext[rle_n] = 0u8
+                cl_freq[0] += 1u32
+                rle_n += 1
+                rem -= 1
+            }
+        } else {
+            rle_sym[rle_n] = v
+            rle_ext[rle_n] = 0u8
+            cl_freq[v.to_u64()] += 1u32
+            rle_n += 1
+            let rem = run - 1
+            while rem >= 3 {
+                let take = if rem > 6 { 6u64 } else { rem }
+                rle_sym[rle_n] = 16u8
+                rle_ext[rle_n] = (take - 3).to_u8()
+                cl_freq[16] += 1u32
+                rle_n += 1
+                rem -= take
+            }
+            while rem > 0 {
+                rle_sym[rle_n] = v
+                rle_ext[rle_n] = 0u8
+                cl_freq[v.to_u64()] += 1u32
+                rle_n += 1
+                rem -= 1
+            }
+        }
+        ri += run
+    }
+
+    let cl_lens = [0u8; 19]
+    build_huff_lengths(cl_freq, 19, 7, mut cl_lens)
+    let hclen: u64 = 19
+    while hclen > 4 && cl_lens[CL_ORDER[hclen - 1].to_u64()] == 0u8 { hclen -= 1 }
+
+    // Exact bit cost of dynamic block vs stored block.
+    let dyn_bits: u64 = 17 + hclen * 3
+    for s in 0..19u64 {
+        let f = cl_freq[s].to_u64()
+        if f > 0 {
+            let ex: u64 = if s == 16 { 2 } else if s == 17 { 3 } else if s == 18 { 7 } else { 0 }
+            dyn_bits += f * (cl_lens[s].to_u64() + ex)
+        }
+    }
+    for s in 0..257u64 {
+        dyn_bits += lit_freq[s].to_u64() * lit_lens[s].to_u64()
+    }
+    for c in 0..29u64 {
+        dyn_bits += lit_freq[257 + c].to_u64() * (lit_lens[257 + c].to_u64() + LEN_EXTRA[c].to_u64())
+    }
+    for c in 0..30u64 {
+        dyn_bits += dist_freq[c].to_u64() * (dist_lens[c].to_u64() + DIST_EXTRA[c].to_u64())
+    }
+    let stored_blocks = (raw_len + 65_534) / 65_535
+    let stored_bits = raw_len * 8 + stored_blocks * 40 + 7
+    if dyn_bits >= stored_bits {
+        emit_stored_span(mut bw, mut out, data, block_start, block_end, last)
+        return
+    }
+
+    let cl_codes = [0u32; 19]
+    let lit_codes = [0u32; 286]
+    let dist_codes = [0u32; 30]
+    build_huff_codes(cl_lens, 19, mut cl_codes)
+    build_huff_codes(lit_lens, 286, mut lit_codes)
+    build_huff_codes(dist_lens, 30, mut dist_codes)
+
+    // Emit dynamic header.
+    let btype: u64 = if last { 5u64 } else { 4u64 }
+    put_bits(mut bw, mut out, btype, 3u64)
+    put_bits(mut bw, mut out, hlit - 257, 5u64)
+    put_bits(mut bw, mut out, hdist - 1, 5u64)
+    put_bits(mut bw, mut out, hclen - 4, 4u64)
+    for i in 0..hclen {
+        put_bits(mut bw, mut out, cl_lens[CL_ORDER[i].to_u64()].to_u64(), 3u64)
+    }
+    for i in 0..rle_n {
+        let s = rle_sym[i].to_u64()
+        let cc = cl_codes[s]
+        put_bits(mut bw, mut out, (cc >> 5u32).to_u64(), (cc & 31u32).to_u64())
+        if s == 16 {
+            put_bits(mut bw, mut out, rle_ext[i].to_u64(), 2u64)
+        } else if s == 17 {
+            put_bits(mut bw, mut out, rle_ext[i].to_u64(), 3u64)
+        } else if s == 18 {
+            put_bits(mut bw, mut out, rle_ext[i].to_u64(), 7u64)
+        }
+    }
+
+    // Fast slice-backed 64-bit token spelling loop (zero per-byte Vec.push overhead).
+    let max_body_bytes = (dyn_bits + 7) / 8 + 16
+    let base_len = out.len()
+    let written = out.write_zeroed_u8(max_body_bytes, { mut dst =>
+        let acc = bw.acc
+        let nb = bw.nb
+        let pos: u64 = 0
+        let dlim = if dst.len() >= 8 { dst.len() - 8 } else { 0 }
+        let ti: u64 = 0
+        while ti < nt && pos <= dlim {
+            let tok = toks[ti]
+            if (tok & 0x8000_0000u32) == 0u32 {
+                let lc = lit_codes[(tok & 255u32).to_u64()]
+                fast_put_slice(mut acc, mut nb, mut pos, mut dst, (lc >> 5u32).to_u64(), (lc & 31u32).to_u64())
+            } else {
+                let lm3 = ((tok >> 15u32) & 511u32).to_u64()
+                let len = lm3 + 3
+                let lcode = LEN_CODE[len].to_u64()
+                let lc = lit_codes[257 + lcode]
+                let lex = LEN_EXTRA[lcode].to_u64()
+                let lbits = (lc & 31u32).to_u64()
+                let lval = (lc >> 5u32).to_u64() | ((len - LEN_BASE[lcode].to_u64()) << (lbits & 63))
+                let back = (tok & 0x7fffu32).to_u64()
+                let dist = back + 1
+                let dcode = dist_sym(dist)
+                let dc = dist_codes[dcode]
+                let dex = DIST_EXTRA[dcode].to_u64()
+                let dbits = (dc & 31u32).to_u64()
+                let dval = (dc >> 5u32).to_u64() | ((dist - DIST_BASE[dcode].to_u64()) << (dbits & 63))
+                let lw = lbits + lex
+                let dw = dbits + dex
+                // Combined length + extra + distance + extra <= 15 + 5 + 15 + 13 = 48 bits, fits in one 64-bit put.
+                fast_put_slice(mut acc, mut nb, mut pos, mut dst, lval | (dval << (lw & 63)), lw + dw)
+            }
+            ti += 1
+        }
+        let eob = lit_codes[256]
+        if pos <= dlim {
+            fast_put_slice(mut acc, mut nb, mut pos, mut dst, (eob >> 5u32).to_u64(), (eob & 31u32).to_u64())
+        }
+        bw.acc = acc
+        bw.nb = nb
+        pos
+    })
+    let _ = written
+    let _ = base_len
+}
+
+/// Compresses `data` into raw RFC 1951 blocks inside `out`.
+/// When `is_last` is true, the final block has `BFINAL = 1` and trailing bits are flushed.
+/// When `is_last` is false, all blocks have `BFINAL = 0` and a sync-flush aligns `out` to a byte boundary.
+@overflow(wrap)
+pub fn deflate_stripe(data: [u8], is_last: bool) -> Vec<u8> {
+    let n = data.len()
+    let out = Vec.with_capacity_u8(n / 2 + 64)
+    let bw = BitsOut { acc: 0, nb: 0 }
+    if n == 0 {
+        emit_stored_span(mut bw, mut out, data, 0, 0, is_last)
+        if !is_last { emit_sync_flush(mut bw, mut out) }
+        return out
+    }
+    if n < 16 {
+        emit_stored_span(mut bw, mut out, data, 0, n, is_last)
+        if !is_last { emit_sync_flush(mut bw, mut out) }
+        return out
+    }
+
+    // 2-entry hash4 buckets (16,384 x 2 u32 = 128 KiB) + 1-entry hash3 table (64 KiB), both L2-resident.
+    // Positions are stored as `pos + 1` so `0` means empty.
+    let head = Vec.filled(HASH_SIZE * 2, 0u32)
+    let htbl = head.view_of_mut()
+    let head3 = Vec.filled(HASH_SIZE, 0u32)
+    let htbl3 = head3.view_of_mut()
+    let toks = Vec.filled(BLOCK_MAX_TOKENS + 8, 0u32)
+    let tbuf = toks.view_of_mut()
+    let lit_freq = [0u32; 286]
+    let dist_freq = [0u32; 30]
+
+    let at: u64 = 0
+    let block_start: u64 = 0
+    let nt: u64 = 0
+    let safe_end = n - 4
+
+    while at < n {
+        if nt >= BLOCK_MAX_TOKENS {
+            emit_dynamic_block(mut bw, mut out, data, block_start, at, tbuf, nt, mut lit_freq, dist_freq, false)
+            block_start = at
+            nt = 0
+            for i in 0..286u64 { lit_freq[i] = 0u32 }
+            for i in 0..30u64 { dist_freq[i] = 0u32 }
+        }
+        if at >= safe_end {
+            let b = data[at].to_u64()
+            tbuf[nt] = b.to_u32()
+            lit_freq[b] += 1u32
+            nt += 1
+            at += 1
+            continue
+        }
+
+        // Fast RLE check: if 4 bytes equal the preceding byte, extend distance-1 run with AVX2.
+        if at > 0 {
+            let prev_b = data[at - 1]
+            let rep4 = prev_b.to_u32() * 0x0101_0101u32
+            if std.bytes.load_u32_le(data, at) == rep4 {
+                let max_l = std.num.min<u64>(MAX_MATCH, n - at)
+                let rlen = rle_len_simd(data, at, prev_b, max_l)
+                let lc = LEN_CODE[rlen].to_u64()
+                tbuf[nt] = 0x8000_0000u32 | ((rlen - 3).to_u32() << 15u32)
+                lit_freq[257 + lc] += 1u32
+                dist_freq[0] += 1u32
+                nt += 1
+                // Update hash at start and end of run so transitions match later.
+                let slot0 = hash4(data, at) * 2
+                htbl[slot0 + 1] = htbl[slot0]
+                htbl[slot0] = (at + 1).to_u32()
+                at += rlen
+                if at < safe_end {
+                    let w_end = std.bytes.load_u32_le(data, at - 1)
+                    let slot1 = (((w_end * HASH_MUL) >> (32 - HASH_BITS).to_u32()).to_u64() & HASH_MASK) * 2
+                    htbl[slot1 + 1] = htbl[slot1]
+                    htbl[slot1] = at.to_u32()
+                    htbl3[hash3(w_end)] = at.to_u32()
+                }
+                continue
+            }
+        }
+
+        let w4 = std.bytes.load_u32_le(data, at)
+        let slot = (((w4 * HASH_MUL) >> (32 - HASH_BITS).to_u32()).to_u64() & HASH_MASK) * 2
+        let p0 = htbl[slot].to_u64()
+        let p1 = htbl[slot + 1].to_u64()
+        htbl[slot + 1] = p0.to_u32()
+        htbl[slot] = (at + 1).to_u32()
+        let s3 = hash3(w4)
+        let q3 = htbl3[s3].to_u64()
+        htbl3[s3] = (at + 1).to_u32()
+
+        let best_len: u64 = 0
+        let best_dist: u64 = 0
+        let max_l = std.num.min<u64>(MAX_MATCH, n - at)
+
+        if p0 > 0 {
+            let cand = p0 - 1
+            let dist = at - cand
+            if dist > 0 && dist <= WINDOW && std.bytes.load_u32_le(data, cand) == w4 {
+                best_len = match_len_simd(data, at, cand, max_l)
+                best_dist = dist
+            }
+        }
+        if p1 > 0 && best_len < 32 {
+            let cand = p1 - 1
+            let dist = at - cand
+            if dist > 0 && dist <= WINDOW && std.bytes.load_u32_le(data, cand) == w4 {
+                let l1 = match_len_simd(data, at, cand, max_l)
+                if l1 > best_len {
+                    best_len = l1
+                    best_dist = dist
+                }
+            }
+        }
+        // Fallback 3-byte hash probe for RGB8 3-byte repeats when 4-byte hash missed.
+        if best_len < 4 && q3 > 0 {
+            let cand = q3 - 1
+            let dist = at - cand
+            if dist > 0 && dist <= WINDOW && (std.bytes.load_u32_le(data, cand) & 0x00ff_ffffu32) == (w4 & 0x00ff_ffffu32) {
+                let l3 = match_len_simd(data, at, cand, max_l)
+                if l3 > best_len && (l3 >= 4 || dist <= 4096) {
+                    best_len = l3
+                    best_dist = dist
+                }
+            }
+        }
+
+        if best_len >= 3 {
+            // 1-step lazy match check: if next position finds a longer match, emit 1 literal first.
+            if best_len < 24 && at + 1 < safe_end {
+                let at1 = at + 1
+                let wn = std.bytes.load_u32_le(data, at1)
+                let sn = (((wn * HASH_MUL) >> (32 - HASH_BITS).to_u32()).to_u64() & HASH_MASK) * 2
+                let q0 = htbl[sn].to_u64()
+                if q0 > 0 {
+                    let cnd = q0 - 1
+                    let d2 = at1 - cnd
+                    if d2 > 0 && d2 <= WINDOW && std.bytes.load_u32_le(data, cnd) == wn {
+                        let max_l2 = std.num.min<u64>(MAX_MATCH, n - at1)
+                        let l2 = match_len_simd(data, at1, cnd, max_l2)
+                        if l2 > best_len + 1 {
+                            let lb = data[at].to_u64()
+                            tbuf[nt] = lb.to_u32()
+                            lit_freq[lb] += 1u32
+                            nt += 1
+                            htbl[sn + 1] = q0.to_u32()
+                            htbl[sn] = (at1 + 1).to_u32()
+                            at = at1
+                            best_len = l2
+                            best_dist = d2
+                        }
+                    }
+                }
+            }
+            let lc = LEN_CODE[best_len].to_u64()
+            let dc = dist_sym(best_dist)
+            tbuf[nt] = 0x8000_0000u32 | ((best_len - 3).to_u32() << 15u32) | (best_dist - 1).to_u32()
+            lit_freq[257 + lc] += 1u32
+            dist_freq[dc] += 1u32
+            nt += 1
+            // Insert intermediate positions for short matches so we don't miss nearby repeats.
+            let next_at = at + best_len
+            let ins_lim = std.num.min<u64>(next_at, safe_end)
+            if best_len <= 16 {
+                let k = at + 1
+                while k < ins_lim {
+                    let sk = hash4(data, k) * 2
+                    htbl[sk + 1] = htbl[sk]
+                    htbl[sk] = (k + 1).to_u32()
+                    k += 1
+                }
+            } else if ins_lim > at + 2 {
+                let sk = hash4(data, ins_lim - 1) * 2
+                htbl[sk + 1] = htbl[sk]
+                htbl[sk] = ins_lim.to_u32()
+            }
+            at = next_at
+        } else {
+            let b = data[at].to_u64()
+            tbuf[nt] = b.to_u32()
+            lit_freq[b] += 1u32
+            nt += 1
+            at += 1
+        }
+    }
+
+    emit_dynamic_block(mut bw, mut out, data, block_start, n, tbuf, nt, mut lit_freq, dist_freq, is_last)
+    if is_last {
+        align_bits(mut bw, mut out)
+    } else {
+        emit_sync_flush(mut bw, mut out)
+    }
+    out
+}
+
+// --------------------- Parallel striped PNG encoder ---------------------
+
+@derive(Copy)
+priv struct StripeJob {
+    y0: u64
+    y1: u64
+    is_last: bool
+}
+
+priv struct StripeOut {
+    zbytes: Vec<u8>
+    adler: u32
+    raw_len: u64
+}
+
+/// Filters rows `y0..y1` from straight RGBA8 `pixels` (`w` pixels wide), computes Adler-32,
+/// and compresses into an RFC 1951 stripe (sync-flushed unless `is_last`).
+priv fn filter_and_compress_stripe(
+    pixels: [u8], w: u64, rgb: bool, y0: u64, y1: u64, is_last: bool,
+) -> StripeOut {
+    let row = w * 4
+    let stride = 1 + w * (if rgb { 3 } else { 4 })
+    let rows = y1 - y0
+    let raw_len = rows * stride
+    let raw = Vec.zeroed_u8(raw_len)
+    let hint: u8 = 2u8
+    for dy in 0..rows {
+        let y = y0 + dy
+        let start = y * row
+        let cur = pixels[start..start + row]
+        if y > 0u64 {
+            let up = pixels[start - row..start]
+            let tag = image.png.try_same_row_tag(cur, up, rgb)
+            if tag != 255u8 {
+                raw[dy * stride] = tag
+                hint = tag
+                continue
+            }
+            let dst = raw.slice_mut(dy * stride, (dy + 1) * stride)
+            hint = image.png.filter_row_hint(cur, up, rgb, hint, mut dst)
+        } else {
+            let dst = raw.slice_mut(0u64, stride)
+            hint = image.png.filter_row_hint(cur, pixels[0..0], rgb, hint, mut dst)
+        }
+    }
+    let adler = std.compress.deflate.adler32(raw)
+    let zbytes = deflate_stripe(raw, is_last)
+    StripeOut { zbytes, adler, raw_len }
+}
+
+priv fn push_be32(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24) & 255u32).to_u8())
+    out.push(((v >> 16) & 255u32).to_u8())
+    out.push(((v >> 8) & 255u32).to_u8())
+    out.push((v & 255u32).to_u8())
+}
+
+/// Assembles a complete PNG (signature + IHDR + `colour_chunks` + single IDAT + IEND)
+/// from ordered compressed stripes in a single allocation.
+pub fn assemble_png(
+    w: u32, h: u32, rgb: bool, colour_chunks: [u8], move stripes: Vec<StripeOut>,
+) -> Vec<u8> {
+    let z_total: u64 = 0
+    let adler: u32 = 1u32
+    for s in stripes {
+        z_total += s.zbytes.len()
+        adler = adler32_combine(adler, s.adler, s.raw_len)
+    }
+    let idat_payload = 2 + z_total + 4
+    let total_cap = 8 + 25 + colour_chunks.len() + 12 + idat_payload + 12
+    let out = Vec.with_capacity_u8(total_cap)
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+    // IHDR chunk (13 bytes payload).
+    push_be32(mut out, 13u32)
+    let ihdr_tag = out.len()
+    out.push_bytes(b"IHDR")
+    push_be32(mut out, w)
+    push_be32(mut out, h)
+    out.push(8u8)
+    out.push(if rgb { 2u8 } else { 6u8 })
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    let ihdr_crc = std.hash.crc32_from(0u32, out.view_of()[ihdr_tag..out.len()])
+    push_be32(mut out, ihdr_crc)
+    // Optional colour chunks directly after IHDR (no post-encode copy).
+    if !colour_chunks.is_empty() {
+        out.push_bytes(colour_chunks)
+    }
+    // Single IDAT chunk wrapping the RFC 1950 zlib stream.
+    push_be32(mut out, idat_payload.to_u32())
+    let idat_tag = out.len()
+    out.push_bytes(b"IDAT")
+    out.push(0x78u8)
+    out.push(0x01u8)
+    for s in move stripes {
+        out.push_bytes(s.zbytes)
+    }
+    push_be32(mut out, adler)
+    let idat_crc = std.hash.crc32_from(0u32, out.view_of()[idat_tag..out.len()])
+    push_be32(mut out, idat_crc)
+    // IEND chunk (constant CRC 0xae426082).
+    out.push_bytes(b"\x00\x00\x00\x00IEND\xae\x42\x60\x82")
+    out
+}
+
+/// Encodes straight-alpha RGBA8 `pixels` (`w` x `h`) into a PNG with `colour_chunks`
+/// inserted after IHDR, parallelizing filtering and DEFLATE across `std.tasks.Tasks`.
+/// Small images (< 32 KiB raw) stay single-threaded with zero pool overhead.
+pub fn encode_rgba_par(
+    pixels: [u8], w: u32, h: u32, known_opaque: bool, colour_chunks: [u8],
+) -> Vec<u8> needs { std.tasks.Tasks } fails { blood_lanczos.pngio.Error } {
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    let rgb = known_opaque || blood_lanczos.resample.opaque_fast(pixels)
+    let stride = 1 + w64 * (if rgb { 3 } else { 4 })
+    let raw_size = stride * h64
+    if w64 * h64 > blood_lanczos.pngio.MAX_OUTPUT_PIXELS || raw_size > blood_lanczos.pngio.MAX_OUTPUT_ROW_BYTES {
+        fail blood_lanczos.pngio.Error.OutputTooLarge { w: w64, h: h64 }
+    }
+    // Tiny images: single-threaded pkg/image encoder (zero thread pool touch, optimal tiny size).
+    if raw_size < 32_768 || h64 < 8 {
+        let px_copy = Vec.with_capacity_u8(pixels.len())
+        px_copy.push_bytes(pixels)
+        return blood_lanczos.pngio.encode(image.Image { w, h, pixels: move px_copy }, colour_chunks)?
+    }
+    // Fixed deterministic stripe count (~256 KiB target, clamped to [1, 32] and h64 / 4),
+    // independent of thread scheduling so repeated runs produce byte-identical PNGs.
+    let want = std.num.max<u64>(1, (raw_size + 262_143) / 262_144)
+    let n_stripes = std.num.min<u64>(std.num.min<u64>(want, 32u64), std.num.max<u64>(1u64, h64 / 4))
+    let threads = std.tasks.Tasks.width()
+    if threads <= 1 || n_stripes <= 1 {
+        let stripes = Vec.with_capacity<StripeOut>(n_stripes)
+        for i in 0..n_stripes {
+            let y0 = (i * h64) / n_stripes
+            let y1 = ((i + 1) * h64) / n_stripes
+            stripes.push(filter_and_compress_stripe(pixels, w64, rgb, y0, y1, i + 1 == n_stripes))
+        }
+        return assemble_png(w, h, rgb, colour_chunks, move stripes)
+    }
+    let jobs = Vec.with_capacity<StripeJob>(n_stripes)
+    for i in 0..n_stripes {
+        let y0 = (i * h64) / n_stripes
+        let y1 = ((i + 1) * h64) / n_stripes
+        jobs.push(StripeJob { y0, y1, is_last: i + 1 == n_stripes })
+    }
+    let stripes = std.tasks.par_map(jobs, { job =>
+        filter_and_compress_stripe(pixels, w64, rgb, job.y0, job.y1, job.is_last)
+    })
+    assemble_png(w, h, rgb, colour_chunks, move stripes)
+}
