@@ -86,8 +86,8 @@ resample and encode timed separately, one benchmark per process, the `blood benc
 
 ## Not done
 
-- Multi-threaded resampling. Resample is now 1.9-2.8x faster than Pillow's single-threaded resize on the
-  non-trivial images (ratio 0.36-0.53),
+- Multi-threaded resampling. Resample is about 1.9-2.7x faster than Pillow's single-threaded resize on the
+  non-trivial images (ratio 0.37-0.52 in the final run),
   and on upscales the PNG encoder (`pkg/image`) is the largest stage. A parallel path would need
   each worker to recompute the horizontal rows at its band edges, plus a deterministic merge. That
   is more code than the remaining gain justifies, so it was skipped and the comparison stays
@@ -95,3 +95,10 @@ resample and encode timed separately, one benchmark per process, the `blood benc
 - Hardware counters: `perf` is not installed, so `blood profile` reports `n/a` for counters and
   cannot sample (`--sample`/`--lines`). Hot spots were found with sub-stage micro-benchmarks and
   `blood profile --fn NAME --asm`.
+
+## Final run
+
+The committed `bench_blood*`, `bench_pillow*` and `bench_table.md` come from a rerun on 24 Dec 2026, 02:31, of a release
+build of master `2a23dd2` (`src/` last changed in `a74080a`, after all I/O review fixes). Same scripts, images,
+factors and run count as above. The two harnesses ran one after the other, with the 1-minute load average about 1.1
+during both and about 12.9 GB free. The earlier run (`85db444`) agreed within a few percent.

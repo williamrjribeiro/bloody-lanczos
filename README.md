@@ -176,7 +176,8 @@ output (16x16 → 3x3, where one value is 11 % of the image). One is a checkerbo
 cause with evidence:
 
 - **Exact model and emulation:** `scripts/exact_model.py` has an exact float64 model of the same maths, and a numpy
-  emulation of every Pillow rounding step. The emulation is **byte-identical to real Pillow on all 457 cases**.
+  emulation of every Pillow rounding step. **Both were written for this project by our own analysis sub-agent**, from
+  the formulas in Pillow's `Resample.c` and `Convert.c`. They were not taken from Pillow or any other outside source. The emulation is **byte-identical to real Pillow on all 457 cases**.
 - **f32 model of our code:** an f32 model of our code is byte-identical to our binary on all 457 cases.
 - **Our output against the exact result:** it is **never more than 1 away, and passes the gate on 457/457**. Every
   value that differs by 1 is within 1e-4 of a .5 rounding tie.
@@ -202,6 +203,11 @@ Two of these tests were deliberately broken to show they catch a kernel that is 
 
 ## Performance
 
+**Where these numbers come from:** a release build of master at commit `2a23dd2`. Its `src/` was last changed in
+`a74080a`, which includes all the I/O fixes from review. They were rerun on 24 Dec 2026 at 02:31, one run at a time, with
+the 1-minute load average about 1.1 and 12.9 GB of memory free. The first benchmark run (commit `85db444`, before the I/O
+fixes) gave the same numbers within a few percent; that run is kept in git history.
+
 Method in `results/BENCH_METHOD.md`. In short:
 - **Machine and versions:** Intel Xeon (Sapphire Rapids class) KVM guest, 8 vCPUs, 16 GB. Blood 0.0.21 release build
   (x86-64-v3, AVX2+FMA; overflow and bounds checks stay on) against Python 3.13.5 + Pillow 13.0.0 (zlib 1.3.1).
@@ -217,19 +223,20 @@ Method in `results/BENCH_METHOD.md`. In short:
 
 | image | factor | output | Blood decode / resample / encode / **total** ms | RSS MB | Pillow decode / resample / encode / **total** ms | RSS MB |
 |---|---|---|---|---|---|---|
-| icon 16x16 | 5 | 80x80 | 0.0 / 0.1 / 0.6 / **2.8** | 2.8 | 24.3 / 0.1 / 15.3 / **39.5** | 25 |
-| screenshot 844x390 | 2 | 1688x780 | 1.6 / 10.7 / 20.0 / **35.5** | 13 | 32.1 / 27.7 / 107.4 / **168.7** | 37 |
-| screenshot 844x390 | 5 | 4220x1950 | 1.6 / 49.2 / 136.7 / **196.2** | 61 | 29.9 / 128.9 / 425.0 / **585.7** | 90 |
-| screenshot 844x390 | -4 | 211x98 | 1.3 / 2.2 / 0.5 / **5.9** | 3.8 | 27.9 / 4.2 / 15.4 / **47.6** | 27 |
-| diagram 1568x1434 | 2 | 3136x2868 | 8.2 / 68.6 / 92.5 / **176.3** | 63 | 48.6 / 173.2 / 293.9 / **515.9** | 110 |
-| diagram 1568x1434 | 5 | 7840x7170 | 9.0 / 327.3 / 477.1 / **827.6** | 375 | 49.3 / 863.4 / 1888.2 / **2810.5** | 465 |
-| diagram 1568x1434 | -2 | 784x717 | 6.0 / 16.2 / 6.9 / **31.2** | 13.5 | 50.2 / 41.5 / 34.7 / **126.9** | 48 |
-| 17 MP diagram 2970x5856 | -2 | 1485x2928 | 62.1 / 131.5 / 38.7 / **236.2** | 86 | 220.1 / 321.4 / 140.1 / **679.1** | 207 |
-| 17 MP diagram 2970x5856 | -5 | 594x1171 | 61.4 / 114.0 / 9.1 / **187.9** | 72 | 221.6 / 250.3 / 39.8 / **508.7** | 173 |
+| icon 16x16 | 5 | 80x80 | 0.0 / 0.1 / 0.4 / **2.2** | 2.8 | 21.0 / 0.1 / 13.7 / **34.9** | 25 |
+| screenshot 844x390 | 2 | 1688x780 | 1.3 / 9.3 / 18.1 / **31.8** | 13 | 26.7 / 24.1 / 97.4 / **147.4** | 37 |
+| screenshot 844x390 | 5 | 4220x1950 | 1.5 / 45.3 / 125.1 / **179.4** | 61 | 27.6 / 118.2 / 388.9 / **535.3** | 90 |
+| screenshot 844x390 | -4 | 211x98 | 1.3 / 2.1 / 0.5 / **6.0** | 3.8 | 27.6 / 4.1 / 15.0 / **46.9** | 28 |
+| diagram 1568x1434 | 2 | 3136x2868 | 8.5 / 68.0 / 91.1 / **173.0** | 63 | 45.6 / 162.1 / 268.5 / **477.0** | 110 |
+| diagram 1568x1434 | 4 | 6272x5736 | 7.2 / 206.1 / 299.6 / **521.2** | 245 | 46.2 / 540.3 / 1130.3 / **1718.5** | 308 |
+| diagram 1568x1434 | 5 | 7840x7170 | 8.5 / 324.6 / 476.1 / **821.9** | 375 | 46.6 / 823.9 / 1820.7 / **2713.3** | 465 |
+| diagram 1568x1434 | -2 | 784x717 | 7.5 / 16.6 / 7.0 / **34.3** | 13.5 | 45.9 / 37.7 / 32.5 / **116.2** | 49 |
+| 17 MP diagram 2970x5856 | -2 | 1485x2928 | 54.2 / 125.5 / 34.8 / **218.6** | 86 | 203.0 / 299.0 / 131.0 / **635.1** | 207 |
+| 17 MP diagram 2970x5856 | -5 | 594x1171 | 52.6 / 102.6 / 7.9 / **165.8** | 72 | 202.4 / 231.2 / 36.6 / **468.0** | 174 |
 
 All 21 cases are in `results/bench_table.md`.
-- **Resampling alone:** our resampler takes **0.36–0.53×** Pillow's time on the non-trivial images.
-- **End to end:** 0.21–0.37×.
+- **Resampling alone:** our resampler takes **0.37–0.52×** Pillow's time on the non-trivial images.
+- **End to end:** 0.13–0.36× on those images (0.05–0.06× on the 16x16 icon, where Python start-up dominates Pillow).
 - **Biggest stage:** on upscales, `pkg/image`'s PNG encoder is the largest stage.
 
 **Bottleneck found and fixed** (`results/bench_before_after.md`, `results/bench_micro.md`):
