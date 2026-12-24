@@ -1,0 +1,307 @@
+namespace blood_lanczos.resample
+
+/// A `w` x `h` RGBA8 image filled with one pixel value.
+priv fn solid(w: u64, h: u64, r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+    let img = Vec.with_capacity<u8>(w * h * 4)
+    for _ in 0..w * h {
+        img.push(r)
+        img.push(g)
+        img.push(b)
+        img.push(a)
+    }
+    img
+}
+
+/// True when every pixel of `img` equals `(r, g, b, a)`.
+priv fn check_all(img: [u8], r: u8, g: u8, b: u8, a: u8) -> bool {
+    for p in 0..img.len() / 4 {
+        let o = p * 4
+        if img[o] != r || img[o + 1] != g || img[o + 2] != b || img[o + 3] != a {
+            return false
+        }
+    }
+    true
+}
+
+/// True when the table for `in_size -> out_size` is well formed: every window is non-empty,
+/// inside `0..in_size`, no longer than the stride, windows never move backwards, and the
+/// weights of each output sum to 1.
+priv fn check_taps(in_size: u64, out_size: u64) -> bool {
+    let t = lanczos3_taps(in_size, out_size)
+    if t.first.len() != out_size || t.count.len() != out_size {
+        return false
+    }
+    for i in 0..out_size {
+        let n = t.count[i]
+        if n == 0 || n > t.stride || t.first[i] + n > in_size {
+            return false
+        }
+        if i > 0 && t.first[i] < t.first[i - 1] {
+            return false
+        }
+        let sum = 0.0f64
+        for j in 0..n {
+            sum += t.weights[i * t.stride + j].to_f64()
+        }
+        if std.f64.abs(sum - 1.0) > 1.0e-5 {
+            return false
+        }
+    }
+    true
+}
+
+/// Resizes a constant image `w` x `h` to `ow` x `oh` and checks it is unchanged everywhere.
+priv fn check_constant(w: u32, h: u32, ow: u32, oh: u32, r: u8, g: u8, b: u8, a: u8) -> bool {
+    let src = solid(w.to_u64(), h.to_u64(), r, g, b, a)
+    let out = resize_rgba(src, w, h, ow, oh)
+    out.len() == ow.to_u64() * oh.to_u64() * 4 && check_all(out, r, g, b, a)
+}
+
+/// An 8 x 6 image: opaque red where `x < 4`, fully transparent BLACK elsewhere.
+priv fn red_beside_clear() -> Vec<u8> {
+    let img = Vec.with_capacity<u8>(8 * 6 * 4)
+    for _ in 0..6 {
+        for x in 0..8 {
+            if x < 4 {
+                img.push(255)
+                img.push(0)
+                img.push(0)
+                img.push(255)
+            } else {
+                img.push(0)
+                img.push(0)
+                img.push(0)
+                img.push(0)
+            }
+        }
+    }
+    img
+}
+
+/// True when no pixel with alpha > 0 has a colour other than (near) pure red, and every
+/// pixel with alpha 0 is all zeros: the transparent black never bleeds into the red.
+priv fn check_pure_red(img: [u8]) -> bool {
+    for p in 0..img.len() / 4 {
+        let o = p * 4
+        if img[o + 3] > 0 {
+            if img[o] < 254 || img[o + 1] != 0 || img[o + 2] != 0 {
+                return false
+            }
+        } else if img[o] != 0 || img[o + 1] != 0 || img[o + 2] != 0 {
+            return false
+        }
+    }
+    true
+}
+
+test "lanczos3 is 1 at 0 and 0 at other integers and at +-3" {
+    assert lanczos3(0.0) == 1.0
+    assert std.f64.abs(lanczos3(1.0)) < 1.0e-12
+    assert std.f64.abs(lanczos3(-1.0)) < 1.0e-12
+    assert std.f64.abs(lanczos3(2.0)) < 1.0e-12
+    assert std.f64.abs(lanczos3(-2.0)) < 1.0e-12
+    assert lanczos3(3.0) == 0.0
+    assert std.f64.abs(lanczos3(-3.0)) < 1.0e-12
+    assert lanczos3(3.5) == 0.0
+    assert lanczos3(-7.0) == 0.0
+}
+
+test "lanczos3 is symmetric and matches known values" {
+    let xs: Vec<f64> = [0.1, 0.25, 0.5, 0.75, 1.3, 1.5, 2.2, 2.9]
+    for x in xs {
+        assert std.f64.abs(lanczos3(x) - lanczos3(-x)) < 1.0e-15
+    }
+    // sinc(0.5) * sinc(1/6) = (2 / pi) * (3 / pi) = 6 / pi^2.
+    let pi = std.f64.PI
+    assert std.f64.abs(lanczos3(0.5) - 6.0 / (pi * pi)) < 1.0e-12
+    // Negative lobe between 1 and 2.
+    assert lanczos3(1.5) < 0.0
+}
+
+test "taps sum to 1 and stay in bounds when upscaling x2..x5" {
+    for k in 2..6u64 {
+        assert check_taps(4, 4 * k)
+        assert check_taps(7, 7 * k)
+        assert check_taps(1, k)
+    }
+}
+
+test "taps sum to 1 and stay in bounds when downscaling /2../5" {
+    for k in 2..6u64 {
+        assert check_taps(4 * k, 4)
+        assert check_taps(7 * k + 3, 7)
+        assert check_taps(k, 1)
+    }
+    assert check_taps(10, 3)
+    assert check_taps(3, 2)
+}
+
+test "taps have the expected windows" {
+    // 4 -> 8: center of output 0 is 0.25, support 3: [trunc(-2.25) -> 0, trunc(3.75) = 3).
+    let up = lanczos3_taps(4, 8)
+    assert up.first[0] == 0 && up.count[0] == 3
+    // Output 7: center 3.75: [trunc(1.25) = 1, min(4, trunc(7.25))) = [1, 4).
+    assert up.first[7] == 1 && up.count[7] == 3
+    // Upscaling uses unit-width kernel: stride ceil(3) * 2 + 1.
+    assert up.stride == 7
+    // 10 -> 2: scale 5, support 15; output 0 center 2.5 covers every source pixel.
+    let down = lanczos3_taps(10, 2)
+    assert down.first[0] == 0 && down.count[0] == 10
+    assert down.first[1] == 0 && down.count[1] == 10
+    assert down.stride == 31
+    // A 1-pixel source axis: every output reads that one pixel with weight 1.
+    let one = lanczos3_taps(1, 5)
+    for i in 0..5u64 {
+        assert one.first[i] == 0 && one.count[i] == 1
+        assert one.weights[i * one.stride] == 1.0
+    }
+    // A 1-pixel output axis reads the whole 7-pixel source.
+    let all = lanczos3_taps(7, 1)
+    assert all.first[0] == 0 && all.count[0] == 7
+}
+
+test "a constant opaque image stays exactly constant for every factor" {
+    for k in 2..6u32 {
+        assert check_constant(6, 5, 6 * k, 5 * k, 200, 100, 37, 255)
+        assert check_constant(20, 15, (20 + k / 2) / k, (15 + k / 2) / k, 200, 100, 37, 255)
+        assert check_constant(3, 4, 3 * k, 4 * k, 0, 255, 128, 255)
+        assert check_constant(21, 13, (21 + k / 2) / k, (13 + k / 2) / k, 0, 255, 128, 255)
+    }
+}
+
+test "a constant semi-transparent image keeps its colour and alpha" {
+    for k in 2..6u32 {
+        assert check_constant(5, 4, 5 * k, 4 * k, 10, 20, 250, 128)
+        assert check_constant(20, 15, (20 + k / 2) / k, (15 + k / 2) / k, 10, 20, 250, 128)
+    }
+}
+
+test "a fully transparent image stays all zeros" {
+    for k in 2..6u32 {
+        // Colour under alpha 0 is meaningless and must not leak out.
+        assert check_constant(5, 4, 5 * k, 4 * k, 0, 0, 0, 0)
+        let src = solid(20, 15, 50, 60, 70, 0)
+        let out = resize_rgba(src, 20, 15, 20 / k, 15 / k)
+        assert check_all(out, 0, 0, 0, 0)
+        let up = resize_rgba(src, 20, 15, 20 * k, 15 * k)
+        assert check_all(up, 0, 0, 0, 0)
+    }
+}
+
+test "identity size returns the input unchanged" {
+    let src = Vec.with_capacity<u8>(5 * 3 * 4)
+    for i in 0..5 * 3 * 4u64 {
+        src.push((i * 37 % 256).to_u8())
+    }
+    let out = resize_rgba(src, 5, 3, 5, 3)
+    assert out == src
+}
+
+test "1x1 to 5x5 replicates the pixel" {
+    let src: Vec<u8> = [10, 200, 30, 255]
+    let out = resize_rgba(src, 1, 1, 5, 5)
+    assert out.len() == 100
+    assert check_all(out, 10, 200, 30, 255)
+    let half: Vec<u8> = [10, 200, 30, 128]
+    assert check_all(resize_rgba(half, 1, 1, 5, 5), 10, 200, 30, 128)
+}
+
+test "7x3 to 1x1 averages to one pixel" {
+    assert check_constant(7, 3, 1, 1, 9, 99, 199, 255)
+    // A horizontal ramp 0, 40, .., 240 is symmetric about its middle (120): the
+    // symmetric kernel centred there gives exactly the middle value.
+    let src = Vec.with_capacity<u8>(7 * 3 * 4)
+    for _ in 0..3 {
+        for x in 0..7u64 {
+            let v = (x * 40).to_u8()
+            src.push(v)
+            src.push(v)
+            src.push(v)
+            src.push(255)
+        }
+    }
+    let out = resize_rgba(src, 7, 3, 1, 1)
+    assert out.len() == 4
+    assert out[0] == 120 && out[1] == 120 && out[2] == 120 && out[3] == 255
+}
+
+test "transparent black never darkens an opaque red block (premultiplied)" {
+    let src = red_beside_clear()
+    assert check_pure_red(resize_rgba(src, 8, 6, 16, 12))
+    assert check_pure_red(resize_rgba(src, 8, 6, 24, 18))
+    assert check_pure_red(resize_rgba(src, 8, 6, 40, 30))
+    assert check_pure_red(resize_rgba(src, 8, 6, 13, 7))
+    assert check_pure_red(resize_rgba(src, 8, 6, 4, 3))
+    assert check_pure_red(resize_rgba(src, 8, 6, 3, 2))
+    assert check_pure_red(resize_rgba(src, 8, 6, 2, 1))
+    assert check_pure_red(resize_rgba(src, 8, 6, 5, 6))
+    // Edge pixels (row 0, x = 8) really are partly transparent, so the check above has teeth.
+    let up = resize_rgba(src, 8, 6, 16, 12)
+    let edge: u64 = 8 * 4
+    assert up[edge + 3] > 0 && up[edge + 3] < 255
+}
+
+test "a 1-pixel checkerboard downscaled by 2 is close to mid grey" {
+    let src = Vec.with_capacity<u8>(16 * 16 * 4)
+    for y in 0..16u64 {
+        for x in 0..16u64 {
+            let v: u8 = if (x + y) % 2 == 0 { 0 } else { 255 }
+            src.push(v)
+            src.push(v)
+            src.push(v)
+            src.push(255)
+        }
+    }
+    let out = resize_rgba(src, 16, 16, 8, 8)
+    for y in 0..8u64 {
+        for x in 0..8u64 {
+            let o = (y * 8 + x) * 4
+            let v = out[o].to_f64()
+            assert out[o + 3] == 255
+            assert out[o] == out[o + 1] && out[o] == out[o + 2]
+            // Clipped windows at the border are lopsided (Python model: 106..149 per axis).
+            assert std.f64.abs(v - 127.5) <= 30.0
+            if x >= 2 && x < 6 && y >= 2 && y < 6 {
+                assert std.f64.abs(v - 127.5) <= 1.5
+            }
+        }
+    }
+}
+
+test "a 4 -> 8 step edge matches independently computed values" {
+    // Opaque grey step 0, 0, 255, 255 widened to 8 pixels, 1 row (vertical pass skipped).
+    // Expected values come from a separate float64 Python model of the formula
+    // (center (i + 0.5) / 2, window [trunc(c - 2.5), trunc(c + 3.5)) clipped to [0, 4),
+    // weights L(x - c + 0.5) normalised): 9.72, -14.01, -24.80, 53.78, 201.22, 279.80,
+    // 269.01, 245.28, which clamp and round to the list below. Pillow 13.0.0's LANCZOS
+    // resize of the same image gives the same bytes.
+    let src = Vec.with_capacity<u8>(16)
+    let step: Vec<u8> = [0, 0, 255, 255]
+    for v in step {
+        src.push(v)
+        src.push(v)
+        src.push(v)
+        src.push(255)
+    }
+    let expected: Vec<u8> = [10, 0, 0, 54, 201, 255, 255, 245]
+    let out = resize_rgba(src, 4, 1, 8, 1)
+    for i in 0..8u64 {
+        assert out[i * 4] == expected[i]
+        assert out[i * 4 + 1] == expected[i] && out[i * 4 + 2] == expected[i]
+        assert out[i * 4 + 3] == 255
+    }
+    // The same edge along the vertical axis (horizontal pass skipped) gives the same column.
+    let col = resize_rgba(src, 1, 4, 1, 8)
+    assert col == out
+    // And through both passes: a 4x4 image whose rows are the step, resized to 8x8.
+    let sq = Vec.with_capacity<u8>(64)
+    for _ in 0..4 {
+        sq.push_bytes(src)
+    }
+    let both = resize_rgba(sq, 4, 4, 8, 8)
+    for y in 0..8u64 {
+        for i in 0..8u64 {
+            assert both[(y * 8 + i) * 4] == expected[i]
+        }
+    }
+}

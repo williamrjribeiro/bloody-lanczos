@@ -1,23 +1,225 @@
+/// Lanczos3 resampling of straight-alpha RGBA8 images.
+///
+/// Same maths as Pillow's `Resample.c` (separable, premultiplied, horizontal pass first),
+/// written fresh: weights are computed in f64 and stored as f32, samples stay f32 between the
+/// passes (clamped to `0..=255`, never rounded), and only the final straight-alpha value is
+/// rounded, once.
+///
+/// Memory: the source is premultiplied one row at a time into a reused f32 row buffer during
+/// the horizontal pass, so the only large buffers are the f32 intermediate
+/// (`rows_needed * out_w * 4` floats) and the u8 output. When the vertical pass is not needed
+/// (`h == out_h`), the intermediate is skipped too and each row goes straight to the output.
+///
+/// Rounding: half up (`trunc(x + 0.5)` on values already clamped to `0..=255`), which for
+/// these non-negative values is round-half-away-from-zero (the `x + 0.5` sum can only differ
+/// from an exact rounding for a value within one f32 ulp below a `.5` boundary).
 namespace blood_lanczos.resample
+
+/// Lanczos3 support radius (in source pixels at scale 1).
+const SUPPORT: f64 = 3.0
+
+/// `sinc(x) = sin(pi x) / (pi x)`, with `sinc(0) = 1`.
+priv fn sinc(x: f64) -> f64 {
+    if x == 0.0 {
+        return 1.0
+    }
+    let px = x * std.f64.PI
+    std.f64.sin(px) / px
+}
+
+/// The Lanczos3 kernel `sinc(x) * sinc(x / 3)` on `[-3, 3)`, zero elsewhere.
+priv fn lanczos3(x: f64) -> f64 {
+    if x >= -SUPPORT && x < SUPPORT {
+        sinc(x) * sinc(x / SUPPORT)
+    } else {
+        0.0
+    }
+}
+
+/// One axis' coefficient table: output index `i` reads source indices
+/// `first[i] .. first[i] + count[i]` with weights `weights[i * stride ..][..count[i]]`
+/// (normalised to sum 1 unless they all were zero).
+priv struct Taps {
+    first: Vec<u64>
+    count: Vec<u64>
+    weights: Vec<f32>
+    stride: u64
+}
+
+/// The Lanczos3 table resampling `in_size` source samples to `out_size` outputs.
+/// `scale = in/out`; when downscaling the kernel is widened by `scale` so it anti-aliases.
+priv fn lanczos3_taps(in_size: u64, out_size: u64) -> Taps
+    requires in_size > 0 && out_size > 0
+{
+    let scale = in_size.to_f64() / out_size.to_f64()
+    let filterscale = std.f64.max(scale, 1.0)
+    let support = SUPPORT * filterscale
+    let inv_fs = 1.0 / filterscale
+    let stride = std.f64.ceil(support).to_u64() * 2 + 1
+    let first = Vec.with_capacity<u64>(out_size)
+    let count = Vec.with_capacity<u64>(out_size)
+    let weights = Vec.filled(out_size * stride, 0.0f32)
+    let raw = Vec.filled(stride, 0.0f64)
+    let in_f = in_size.to_f64()
+    for i in 0..out_size {
+        let center = (i.to_f64() + 0.5) * scale
+        // `to_u64` truncates toward zero and saturates negatives to 0: max(0, trunc(..)).
+        let lo = (center - support + 0.5).to_u64()
+        let hi_f = std.f64.min(center + support + 0.5, in_f)
+        let hi = std.num.max(hi_f.to_u64(), lo)
+        let n = std.num.min(hi - lo, stride)
+        let sum = 0.0f64
+        for j in 0..n {
+            let wt = lanczos3(((lo + j).to_f64() - center + 0.5) * inv_fs)
+            raw[j] = wt
+            sum += wt
+        }
+        let norm = if sum != 0.0 { 1.0 / sum } else { 1.0 }
+        let at = i * stride
+        for j in 0..n {
+            weights[at + j] = (raw[j] * norm).to_f32()
+        }
+        first.push(lo)
+        count.push(n)
+    }
+    Taps { first, count, weights, stride }
+}
+
+/// Premultiplies one source row (`w` pixels starting at byte `at`) into `dst` from float index
+/// `dst_at`, as f32 (`c * a / 255`, unrounded; alpha kept as is).
+priv fn premultiply_row(src: [u8], at: u64, w: u64, mut dst: [f32], dst_at: u64) {
+    let k: f32 = 1.0 / 255.0
+    for x in 0..w {
+        let p = at + x * 4
+        let a = src[p + 3].to_f32()
+        let s = a * k
+        let o = dst_at + x * 4
+        dst[o] = src[p].to_f32() * s
+        dst[o + 1] = src[p + 1].to_f32() * s
+        dst[o + 2] = src[p + 2].to_f32() * s
+        dst[o + 3] = a
+    }
+}
+
+/// Horizontal pass over one premultiplied row: writes `taps.first.len()` pixels into `dst`
+/// starting at float index `at`, each clamped to `0..=255`.
+priv fn filter_row(row: [f32], taps: Taps, mut dst: [f32], at: u64) {
+    let first: [u64] = taps.first
+    let count: [u64] = taps.count
+    let weights: [f32] = taps.weights
+    let stride = taps.stride
+    for x in 0..first.len() {
+        let base = first[x] * 4
+        let k = x * stride
+        let acc = std.simd.f32x4.splat(0.0)
+        for j in 0..count[x] {
+            let px = std.simd.f32x4.load_slice(row, base + j * 4)
+            acc = std.simd.f32x4.fma(std.simd.f32x4.splat(weights[k + j]), px, acc)
+        }
+        std.simd.f32x4.store_slice(std.simd.f32x4.clamp(acc, 0.0, 255.0), mut dst, at + x * 4)
+    }
+}
+
+/// Converts `n` premultiplied f32 pixels (`line[0 .. n * 4]`) to straight RGBA8 at
+/// `out[o ..]`. Alpha is clamped to `0..=255`; a pixel whose alpha rounds to 0 becomes
+/// `(0, 0, 0, 0)`; otherwise colour is `clamp(round(c * 255 / alpha), 0, 255)` using the
+/// unrounded alpha (so a colour shared by every contributing pixel survives exactly, whatever
+/// the alpha), and alpha is `round(alpha)`.
+priv fn unpremultiply_row(line: [f32], n: u64, mut out: [u8], o: u64) {
+    let half = std.simd.f32x4.splat(0.5)
+    for x in 0..n {
+        let v = std.simd.f32x4.load_slice(line, x * 4)
+        let a = std.f32.clamp(std.simd.f32x4.lane(v, 3), 0.0, 255.0)
+        let p = o + x * 4
+        if a < 0.5 {
+            out[p] = 0
+            out[p + 1] = 0
+            out[p + 2] = 0
+            out[p + 3] = 0
+        } else {
+            let c = std.simd.f32x4.clamp(v * std.simd.f32x4.splat(255.0 / a), 0.0, 255.0)
+            let q = std.simd.f32x4.to_i32(c + half)
+            out[p] = std.simd.i32x4.lane(q, 0).to_u8()
+            out[p + 1] = std.simd.i32x4.lane(q, 1).to_u8()
+            out[p + 2] = std.simd.i32x4.lane(q, 2).to_u8()
+            out[p + 3] = (a + 0.5).to_u8()
+        }
+    }
+}
+
+/// `acc[k] += wt * src[at + k]` for every `k < acc.len()` (a multiple of 4).
+priv fn accumulate_row(mut acc: [f32], src: [f32], at: u64, wt: f32) {
+    let n = acc.len()
+    let w8 = std.simd.f32x8.splat(wt)
+    let k: u64 = 0
+    while k + 8 <= n {
+        let s = std.simd.f32x8.load_slice(src, at + k)
+        let d = std.simd.f32x8.load_slice(acc, k)
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(w8, s, d), mut acc, k)
+        k += 8
+    }
+    if k < n {
+        let w4 = std.simd.f32x4.splat(wt)
+        let s = std.simd.f32x4.load_slice(src, at + k)
+        let d = std.simd.f32x4.load_slice(acc, k)
+        std.simd.f32x4.store_slice(std.simd.f32x4.fma(w4, s, d), mut acc, k)
+    }
+}
 
 /// Resizes straight-alpha RGBA8 `src` (w*h*4 bytes, row-major) to out_w x out_h with Lanczos3,
 /// premultiplied internally. Returns straight-alpha RGBA8, out_w*out_h*4 bytes.
-/// STUB: nearest-neighbour placeholder until the real core lands.
 pub fn resize_rgba(src: [u8], w: u32, h: u32, out_w: u32, out_h: u32) -> Vec<u8>
     requires w > 0 && h > 0 && out_w > 0 && out_h > 0 && src.len() == w.to_u64() * h.to_u64() * 4
 {
+    let iw = w.to_u64()
+    let ih = h.to_u64()
     let ow = out_w.to_u64()
     let oh = out_h.to_u64()
-    let out = Vec.with_capacity<u8>(ow * oh * 4)
-    for y in 0..oh {
-        let sy = y * h.to_u64() / oh
-        for x in 0..ow {
-            let sx = x * w.to_u64() / ow
-            let at = (sy * w.to_u64() + sx) * 4
-            for c in 0..4u64 {
-                out.push(src[at + c])
-            }
+    if iw == ow && ih == oh {
+        let same = Vec.with_capacity<u8>(src.len())
+        same.push_bytes(src)
+        return same
+    }
+    let out = Vec.zeroed_u8(ow * oh * 4)
+    let need_h = iw != ow
+    let need_v = ih != oh
+    let htaps = lanczos3_taps(iw, ow)
+    let row = Vec.filled(iw * 4, 0.0f32)
+    let line = Vec.filled(ow * 4, 0.0f32)
+    if !need_v {
+        // Horizontal only: each row goes straight from source to output.
+        for y in 0..ih {
+            premultiply_row(src, y * iw * 4, iw, mut row, 0)
+            filter_row(row, htaps, mut line, 0)
+            unpremultiply_row(line, ow, mut out, y * ow * 4)
         }
+        return out
+    }
+    let vtaps = lanczos3_taps(ih, oh)
+    // Only source rows some output row reads are filtered horizontally.
+    let y0 = vtaps.first[0]
+    let y1 = vtaps.first[oh - 1] + vtaps.count[oh - 1]
+    let rstride = ow * 4
+    let mid = Vec.filled((y1 - y0) * rstride, 0.0f32)
+    for y in y0..y1 {
+        if need_h {
+            premultiply_row(src, y * iw * 4, iw, mut row, 0)
+            filter_row(row, htaps, mut mid, (y - y0) * rstride)
+        } else {
+            premultiply_row(src, y * iw * 4, iw, mut mid, (y - y0) * rstride)
+        }
+    }
+    let vw: [f32] = vtaps.weights
+    for oy in 0..oh {
+        for k in 0..rstride {
+            line[k] = 0.0
+        }
+        let r0 = vtaps.first[oy] - y0
+        let kat = oy * vtaps.stride
+        for j in 0..vtaps.count[oy] {
+            accumulate_row(mut line, mid, (r0 + j) * rstride, vw[kat + j])
+        }
+        unpremultiply_row(line, ow, mut out, oy * ow * 4)
     }
     out
 }
