@@ -642,31 +642,6 @@ priv fn store_low_bytes(lo: simd<f32, 8>, hi: simd<f32, 8>, force_alpha: bool, m
     std.simd.u8x16.store(res, mut out, at)
 }
 
-/// Packs the low bytes of 32 biased-integer `f32` lanes (`b0, b1, b2, b3`) into 32 contiguous
-/// bytes using one 256-bit `u8x32.swizzle`, one `u32x8` lane interleave (`vpermd`), and one
-/// 32-byte AVX2 store (replacing two 16-byte packs/stores and halving output bounds checks).
-@inline(always)
-@overflow(wrap)
-priv fn store_low_bytes32(
-    b0: simd<f32, 8>, b1: simd<f32, 8>, b2: simd<f32, 8>, b3: simd<f32, 8>,
-    force_alpha: bool, mut out: [u8], at: u64,
-) {
-    let m255 = std.simd.i32x8.splat(255i32)
-    let p01 = (f32x8_bits(b0) & m255) | ((f32x8_bits(b1) & m255) << std.simd.i32x8.splat(8i32))
-    let p23 = ((f32x8_bits(b2) & m255) << std.simd.i32x8.splat(16i32)) | (f32x8_bits(b3) << std.simd.i32x8.splat(24i32))
-    let buf = [0u8; 32]
-    std.simd.i32x8.store(p01 | p23, mut buf, 0)
-    let sh = std.simd.u8x32.from_array([
-        0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15,
-        0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15,
-    ])
-    std.simd.u8x32.store(std.simd.u8x32.swizzle(std.simd.u8x32.load(buf, 0), sh), mut buf, 0)
-    let px = std.simd.u32x8.load(buf, 0).to_array()
-    let ord = std.simd.u32x8.from_array([px[0], px[4], px[1], px[5], px[2], px[6], px[3], px[7]])
-    let res = if force_alpha { ord | std.simd.u32x8.splat(0xff00_0000u32) } else { ord }
-    std.simd.u32x8.store(res, mut out, at)
-}
-
 /// Two premultiplied pixels (`v`) to straight form, with per-pixel alpha `a` (clamped) and
 /// colour scale `s` (`255 / a`, or 0 when `a < 0.5`): returns `floor(clamp(..) + 0.5) + BIAS`
 /// per lane, the alpha lanes carrying `a` itself.
@@ -692,7 +667,8 @@ priv fn emit_8px_f32(
         let b1 = std.simd.f32x8.clamp(v1, 0.0f32, 255.0f32) + bias
         let b2 = std.simd.f32x8.clamp(v2, 0.0f32, 255.0f32) + bias
         let b3 = std.simd.f32x8.clamp(v3, 0.0f32, 255.0f32) + bias
-        store_low_bytes32(b0, b1, b2, b3, true, mut out, at)
+        store_low_bytes(b0, b1, true, mut out, at)
+        store_low_bytes(b2, b3, true, mut out, at + 16)
     } else {
         let a8 = std.simd.f32x8.clamp(std.simd.f32x8.from_array([
             v0.lane(3), v0.lane(7), v1.lane(3), v1.lane(7),
@@ -706,7 +682,8 @@ priv fn emit_8px_f32(
         let b1 = unpremultiply_pair(v1, aa[2], aa[3], sa[2], sa[3])
         let b2 = unpremultiply_pair(v2, aa[4], aa[5], sa[4], sa[5])
         let b3 = unpremultiply_pair(v3, aa[6], aa[7], sa[6], sa[7])
-        store_low_bytes32(b0, b1, b2, b3, false, mut out, at)
+        store_low_bytes(b0, b1, false, mut out, at)
+        store_low_bytes(b2, b3, false, mut out, at + 16)
     }
 }
 
