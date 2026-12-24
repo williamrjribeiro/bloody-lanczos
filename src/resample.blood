@@ -176,8 +176,8 @@ priv fn widen16_hi(v: simd<u8, 16>) -> simd<f32, 8> {
 }
 
 /// Widens one opaque RGB8 source row (`w` pixels = `3 * w` bytes starting at `src[at ..]`)
-/// directly into `dst[dst_at ..]` as f32 RGBA (alpha lane = 255.0), writing 4 zero padding
-/// floats at `dst_at + w * 4` when space allows. Avoids RGB8 -> RGBA8 expansion during decode.
+/// directly into `dst[dst_at ..]` as f32 RGBA (alpha lane = 0.0 since opaque emit overwrites
+/// alpha to 255), writing 4 zero padding floats at `dst_at + w * 4` when space allows.
 priv fn widen_rgb_row_simd(src: [u8], at: u64, w: u64, mut dst: [f32], dst_at: u64) {
     let sbytes = w * 3
     let dfloats = w * 4
@@ -185,16 +185,30 @@ priv fn widen_rgb_row_simd(src: [u8], at: u64, w: u64, mut dst: [f32], dst_at: u
         return
     }
     let sh = std.simd.u8x16.from_array([0, 1, 2, 16, 3, 4, 5, 16, 6, 7, 8, 16, 9, 10, 11, 16])
-    let alpha_ff = std.simd.u8x16.from_array([0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255])
     let x: u64 = 0
     if src.len() >= 16 && at <= src.len() - 16 {
-        let max_s = src.len() - 16
-        while x + 4 <= w && at + x * 3 <= max_s {
-            let v = std.simd.u8x16.swizzle(std.simd.u8x16.load(src, at + x * 3), sh) | alpha_ff
-            let dp = dst_at + x * 4
-            std.simd.f32x8.store_slice(widen16_lo(v), mut dst, dp)
-            std.simd.f32x8.store_slice(widen16_hi(v), mut dst, dp + 8)
-            x += 4
+        let g4 = std.num.min<u64>(w / 4, (src.len() - 16 - at) / 12 + 1)
+        if g4 > 0 {
+            let s = src[at..at + g4 * 12 + 4]
+            let g8 = g4 / 2
+            for g in 0..g8 {
+                let si = g * 24
+                let dp = dst_at + g * 32
+                let v0 = std.simd.u8x16.swizzle(std.simd.u8x16.load(s, si), sh)
+                let v1 = std.simd.u8x16.swizzle(std.simd.u8x16.load(s, si + 12), sh)
+                std.simd.f32x8.store_slice(widen16_lo(v0), mut dst, dp)
+                std.simd.f32x8.store_slice(widen16_hi(v0), mut dst, dp + 8)
+                std.simd.f32x8.store_slice(widen16_lo(v1), mut dst, dp + 16)
+                std.simd.f32x8.store_slice(widen16_hi(v1), mut dst, dp + 24)
+            }
+            if (g4 & 1) != 0 {
+                let si = g8 * 24
+                let dp = dst_at + g8 * 32
+                let v0 = std.simd.u8x16.swizzle(std.simd.u8x16.load(s, si), sh)
+                std.simd.f32x8.store_slice(widen16_lo(v0), mut dst, dp)
+                std.simd.f32x8.store_slice(widen16_hi(v0), mut dst, dp + 8)
+            }
+            x = g4 * 4
         }
     }
     while x < w {
