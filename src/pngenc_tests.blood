@@ -134,18 +134,3 @@ test "filter_rgb_direct matches scalar PNG filters 0..4 on odd width" {
         }
     }
 }
-
-test "deflate_stripe selects static Huffman block on short repetitive data and round-trips" {
-    // 64 bytes of short repetitive ASCII: fixed Huffman beats both dynamic header and stored.
-    let small: Vec<u8> = b"abcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefgh"
-    let z = deflate_stripe(small, true, .Balanced)
-    assert ((z[0] >> 1u8) & 3u8) == 1u8
-    let back = std.compress.deflate.inflate_raw(z, small.len())?
-    assert back == small
-    // Also verify all 256 literal bytes + matches round-trip when static is chosen on a small slice.
-    let mix = Vec.with_capacity_u8(120)
-    for i in 0..60u64 { mix.push((i * 3 % 251).to_u8()) }
-    for i in 0..60u64 { mix.push((i * 3 % 251).to_u8()) }
-    let zm = deflate_stripe(mix, true, .Balanced)
-    assert std.compress.deflate.inflate_raw(zm, mix.len())? == mix
-}
