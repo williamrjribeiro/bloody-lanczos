@@ -105,56 +105,6 @@ pub fn adler32_combine(adler1: u32, adler2: u32, len2: u64) -> u32 {
     ((sum2 << 16) | sum1).to_u32()
 }
 
-@inline
-@overflow(wrap)
-priv fn gf2_mul(mat: [u32; 32], vec: u32) -> u32 {
-    let sum: u32 = 0u32
-    let v = vec
-    let i: u64 = 0
-    while v != 0u32 {
-        if (v & 1u32) != 0u32 { sum ^= mat[i] }
-        v >>= 1u32
-        i += 1
-    }
-    sum
-}
-
-@inline
-@overflow(wrap)
-priv fn gf2_square(mut sq: [u32; 32], mat: [u32; 32]) {
-    for n in 0..32u64 {
-        sq[n] = gf2_mul(mat, mat[n])
-    }
-}
-
-/// Combines two IEEE 802.3 CRC-32 checksums: `crc32(a ++ b) == crc32_combine(crc32(a), crc32(b), b.len())`.
-@overflow(wrap)
-pub fn crc32_combine(crc1_in: u32, crc2: u32, len2_in: u64) -> u32 {
-    if len2_in == 0 { return crc1_in }
-    let crc1 = crc1_in
-    let len2 = len2_in
-    let odd = [0u32; 32]
-    let even = [0u32; 32]
-    odd[0] = 0xedb8_8320u32
-    let row: u32 = 1u32
-    for n in 1..32u64 {
-        odd[n] = row
-        row <<= 1u32
-    }
-    gf2_square(mut even, odd)
-    gf2_square(mut odd, even)
-    while len2 > 0 {
-        gf2_square(mut even, odd)
-        if (len2 & 1) != 0 { crc1 = gf2_mul(even, crc1) }
-        len2 >>= 1
-        if len2 == 0 { break }
-        gf2_square(mut odd, even)
-        if (len2 & 1) != 0 { crc1 = gf2_mul(odd, crc1) }
-        len2 >>= 1
-    }
-    crc1 ^ crc2
-}
-
 // --------------------- Fast LSB-first bit writer ---------------------
 
 @derive(Copy)
@@ -1200,7 +1150,6 @@ priv struct StripeJob {
 priv struct StripeOut {
     zbytes: Vec<u8>
     adler: u32
-    crc: u32
     raw_len: u64
     rs_ns: u64 = 0
     enc_ns: u64 = 0
@@ -1374,11 +1323,10 @@ priv fn fused_opaque_stripe(
     } else {
         emit_sync_flush(mut bw, mut zbytes)
     }
-    let crc = std.hash.crc32_from(0u32, zbytes)
     let t1 = std.perf.now_ns()
     enc_ns += t1 - tf0
     let rs_ns = if t1 - t0 > enc_ns { (t1 - t0) - enc_ns } else { 0 }
-    StripeOut { zbytes, adler, crc, raw_len, rs_ns, enc_ns }
+    StripeOut { zbytes, adler, raw_len, rs_ns, enc_ns }
 }
 
 /// Filters rows `y0..y1` from straight RGBA8 `pixels` (`w` pixels wide), computes Adler-32,
@@ -1420,8 +1368,7 @@ priv fn filter_and_compress_stripe(
     }
     let adler = std.compress.deflate.adler32(raw)
     let zbytes = deflate_stripe(raw, is_last, mode)
-    let crc = std.hash.crc32_from(0u32, zbytes)
-    StripeOut { zbytes, adler, crc, raw_len }
+    StripeOut { zbytes, adler, raw_len }
 }
 
 priv fn push_be32(mut out: Vec<u8>, v: u32) {
@@ -1438,19 +1385,10 @@ pub fn assemble_png(
 ) -> Vec<u8> {
     let z_total: u64 = 0
     let adler: u32 = 1u32
-    let idat_crc: u32 = std.hash.crc32_from(0u32, b"IDAT\x78\x01")
     for s in stripes {
         z_total += s.zbytes.len()
         adler = adler32_combine(adler, s.adler, s.raw_len)
-        idat_crc = crc32_combine(idat_crc, s.crc, s.zbytes.len())
     }
-    let adler_be: [u8; 4] = [
-        ((adler >> 24) & 255u32).to_u8(),
-        ((adler >> 16) & 255u32).to_u8(),
-        ((adler >> 8) & 255u32).to_u8(),
-        (adler & 255u32).to_u8(),
-    ]
-    idat_crc = std.hash.crc32_from(idat_crc, adler_be)
     let idat_payload = 2 + z_total + 4
     let total_cap = 8 + 25 + colour_chunks.len() + 12 + idat_payload + 12
     let out = Vec.with_capacity_u8(total_cap)
@@ -1474,11 +1412,15 @@ pub fn assemble_png(
     }
     // Single IDAT chunk wrapping the RFC 1950 zlib stream.
     push_be32(mut out, idat_payload.to_u32())
-    out.push_bytes(b"IDAT\x78\x01")
+    let idat_tag = out.len()
+    out.push_bytes(b"IDAT")
+    out.push(0x78u8)
+    out.push(0x01u8)
     for s in move stripes {
         out.push_bytes(s.zbytes)
     }
-    out.push_bytes(adler_be)
+    push_be32(mut out, adler)
+    let idat_crc = std.hash.crc32_from(0u32, out.view_of()[idat_tag..out.len()])
     push_be32(mut out, idat_crc)
     // IEND chunk (constant CRC 0xae426082).
     out.push_bytes(b"\x00\x00\x00\x00IEND\xae\x42\x60\x82")

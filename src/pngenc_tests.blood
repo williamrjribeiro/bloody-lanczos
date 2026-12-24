@@ -41,17 +41,6 @@ test "adler32_combine matches single-pass adler32 across split points" {
     }
 }
 
-test "crc32_combine matches single-pass crc32 across split points" {
-    let data = make_test_image(200, 100, 200)
-    let full = std.hash.crc32_from(0u32, data)
-    let splits: [u64; 6] = [0, 1, 17, 4096, 65_521, data.len() - 1]
-    for sp in splits {
-        let c1 = std.hash.crc32_from(0u32, data.view_of()[0..sp])
-        let c2 = std.hash.crc32_from(0u32, data.view_of()[sp..])
-        assert crc32_combine(c1, c2, data.len() - sp) == full
-    }
-}
-
 test "deflate_stripe round-trips single and sync-flushed multi-stripe streams" {
     let data = make_test_image(96, 80, 255)
     // Single stripe
