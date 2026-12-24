@@ -628,7 +628,7 @@ priv fn DeflateScratch.new(mode: CompressMode) -> DeflateScratch {
     }
 }
 
-const CHAIN_BLOCK_TOKENS: u64 = 24_576
+const CHAIN_BLOCK_TOKENS: u64 = 12_288
 
 @inline(always)
 @overflow(wrap)
