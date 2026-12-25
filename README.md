@@ -256,9 +256,26 @@ third-party implementations, set the tool environment variables and rerun it.
 
 - Scripts and wrappers: [`bench/compare/`](bench/compare/)
 - Machine/OS/toolchain data: [`results/compare/machine.md`](results/compare/machine.md)
-- Committed partial smoke run (clearly marked partial; the supervisor runs the final quiet-machine benchmark into `results/compare/summary.md` and `results/compare/runs.csv`):
+- Final quiet-machine comparison: [`results/compare/summary.md`](results/compare/summary.md),
+  raw timings [`results/compare/runs.csv`](results/compare/runs.csv) and
+  [`results/compare/build_info.json`](results/compare/build_info.json).
+- Earlier partial smoke run (not the final numbers):
   [`results/compare/smoke/summary.md`](results/compare/smoke/summary.md) and
-  [`results/compare/smoke/runs.csv`](results/compare/smoke/runs.csv)
+  [`results/compare/smoke/runs.csv`](results/compare/smoke/runs.csv).
+
+Rerun from the repository root (set the tool paths described in `bench/compare/README.md`):
+
+```sh
+python3 bench/compare/run_compare.py
+python3 bench/compare/machine_info.py
+```
+
+Whole-command times include PNG decode and encode. The Rust wrappers share the
+`image` crate PNG encoder, and encoding the 1280x960 output alone took about
+350 ms, close to the whole Rust command time on that case, so those rows are
+not a measure of the resizers alone. libvips upscales use bicubic interpolation,
+not Lanczos3. zignal's `.lanczos` is a 2D 6x6 kernel that leaves border pixels
+unset and differs strongly from Pillow, so it is not an equivalent Lanczos3.
 
 ## Known limits
 

@@ -1,6 +1,6 @@
 # Benchmark machine and toolchain
 
-- Generated: 2026-12-25 20:36:42 (local time; host-identifying values scrubbed)
+- Generated: 2026-12-25 20:54:45 (local time; host-identifying values scrubbed)
 - CPU: Intel(R) Xeon(R) Processor
 - Cores/threads: logical CPUs: 8; physical cores: 8 (threads/core: 1.00)
 - CPU SIMD flags present: avx, avx2, fma, avx512f, avx512bw, avx512vl, amx_tile
@@ -9,7 +9,7 @@
 - OS: Debian GNU/Linux 13 (trixie); kernel: 6.12.113+; architecture: x86_64; libc: glibc 2.41
 - Virtualization/container: virtualized (hypervisor CPU flag); container: none detected
 - Work-directory filesystem: `ext4` (mount point /)
-- Load average at generation: 0.78 1.13 1.05
+- Load average at generation: 0.73 1.05 1.08
 
 ## Versions and flags
 
