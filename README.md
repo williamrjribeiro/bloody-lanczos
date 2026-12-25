@@ -86,6 +86,7 @@ refuses to load a package folder that contains one.
 | `OPTIMIZATIONS.md` | the ledger of every speed technique tried in rounds 2, 3 and 4, kept or undone, with results |
 | `results/opt2/changes.csv` | raw per-commit round-3 ledger data (one row per commit) |
 | `results/opt3/changes.csv` | raw per-commit round-4 ledger data (one row per commit) |
+| `LICENSE` | MIT licence for this project |
 
 ## the reference, and its bloodline
 
@@ -360,3 +361,10 @@ sub-agents, at most 4 at a time:
   found spec gaps (trailing data, grey iCCP, the stdout message, tRNS) and gaps in test coverage.
 
 Commits are unsigned. Write with blood, and you will experience that blood is spirit.
+
+## licence
+
+This project is licensed under the MIT License. See [`LICENSE`](LICENSE).
+
+Pillow's reference materials in `docs/reference/` stay under Pillow's MIT-CMU licence; the full notice is in
+[`docs/reference/LICENSE-Pillow`](docs/reference/LICENSE-Pillow).
