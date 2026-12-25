@@ -246,6 +246,20 @@ Two of these tests were deliberately broken to show they catch a kernel that is 
 - **Helped:** SIMD `u8x16 -> f32x8` premultiply + opaque fast path; 256-bit `f32x8` paired-tap 4-row batched horizontal pass; fused vertical + unpremultiply with 6-tap kernel and 2-swizzle byte packing (`blood bench` 1080p ×2 single-threaded `61.4 → 25.7 ms`); `PoolTasks` multi-core parallelism + `par_map_dynamic(..., 1)` dynamic work-stealing (from `zaydiscold/gyrase`); parallel sync-flushed `Balanced` 4-byte hash-chain + O(1) 3-byte hash + lazy DEFLATE (`adler32_combine`); fused L1-hot 2-row + L2-hot ≤512 KiB chunk streaming; stride-sampled PNG row filtering; direct strided RGB8 PNG decode with 8-row mixed `Up`/`Paeth` AVX2 diagonal wavefront.
 - **Did not help (reverted):** Q14/Q7 `i16x16.madd` (`VPMADDWD`) fixed-point resampler (2.5–3.1× slower than 4-way unrolled `f32x8` AVX2 FMA); pre-packed `Vec<simd<f32, 8>>` tap weights (neutral/0.96–1.00× due to 4× larger L1d footprint); aggressive LZ77 miss-skip (negligible speed gain, +1.5% size).
 
+## Cross-implementation benchmark
+
+`bench/compare/` holds a reproducible comparison of the Blood resizer against
+other Rust, Zig and C Lanczos3 PNG resizers (plus Pillow as reference), using
+only synthetic images and whole-process timing. See
+[`bench/compare/README.md`](bench/compare/README.md) for how to obtain the
+third-party implementations, set the tool environment variables and rerun it.
+
+- Scripts and wrappers: [`bench/compare/`](bench/compare/)
+- Machine/OS/toolchain data: [`results/compare/machine.md`](results/compare/machine.md)
+- Committed partial smoke run (clearly marked partial; the supervisor runs the final quiet-machine benchmark into `results/compare/summary.md` and `results/compare/runs.csv`):
+  [`results/compare/smoke/summary.md`](results/compare/smoke/summary.md) and
+  [`results/compare/smoke/runs.csv`](results/compare/smoke/runs.csv)
+
 ## Known limits
 
 - The output is always 8 bits per channel and RGB/RGBA. 16-bit precision is not kept, and grey or palette inputs are
