@@ -1,6 +1,8 @@
-# Factor runs
+# factor runs
 
-Binary: `/workspace/blood-lanczos/bin/blood_lanczos`
+Every image, every factor, and whether the output came out the expected size.
+
+Binary: `bin/blood_lanczos`
 
 472 cases: 457 ok, 15 refused as expected, 0 FAILED
 

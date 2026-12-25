@@ -1,11 +1,13 @@
-# Benchmark Results: Baseline (`b581f39`) vs Optimized (`opt-neon`, `9716213`) vs Pillow 13.0.0
+# benchmark Results: Baseline (`b581f39`) vs Optimized (`opt-neon`, `9716213`) vs Pillow 13.0.0
+
+Before and after the round-2 speed work, against Pillow.
 
 ## Environment & Methodology
 
 - **Machine:** Intel Xeon (Sapphire/Emerald Rapids class, x86-64-v3 AVX2+FMA) KVM guest, 8 vCPUs, 16 GiB RAM, no swap.
 - **Compiler & Build:** Blood `0.0.21`, standard release build (`blood build -o bin/blood_lanczos`; zero `unsafe`).
 - **Protocol:** Alternating runs on idle machine (`1` untimed warm-up + `5` or `7` timed rounds per case, medians reported) comparing:
-  1. **Old (`b581f39`)**: original single-threaded baseline binary (`/workspace/blood-lanczos-opt/blood_lanczos-b581f39`).
+  1. **Old (`b581f39`)**: original single-threaded baseline binary (the saved `b581f39` build).
   2. **New `Balanced` (default) 1T & 8T**: 4-byte hash-chain LZ77 (depth 24, `max_lazy = 16`, 2-byte end-of-match reject) + O(1) 3-byte hash probe across the 32 KiB window + 12,288-token Dynamic Huffman blocks (`BLOOD_THREADS=1` vs default 8 threads).
   3. **New `Fast` (`BLOOD_LANCZOS_COMPRESS=fast`) 1T & 8T**: 2-way `hash4` + 1-way `hash3` + 1-step lazy matching.
   4. **Pillow 13.0.0 (1T)**: `scripts/bench_pillow.py --worker`, fresh Python process per run; both `pil_total` (decode+resize+encode+write excluding interpreter start-up) and `pil_wall` (full process wall time) are recorded in `bench_after.csv`.

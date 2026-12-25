@@ -1,9 +1,11 @@
-# Optimisation log: every trick tried on blood_lanczos, with results
+# optimisation log: every drop of blood squeezed out of bloody-lanczos, with results
 
 This file is the human-readable record of every speed technique that was tried on this
-Lanczos3 PNG resizer, whether it was kept or undone. It is meant to be readable months
+Lanczos3 PNG resizer, whether it was kept or undone. Some ideas drew blood. Most of them
+just bled time, and were buried with a revert commit. It is meant to be readable months
 later by someone who was not here. Raw per-run numbers live in the benchmark files named
-in each section; this file is the ledger that explains them.
+in each section; this file is the ledger that explains them. Every experiment from #1 to #68
+is here, with its exact numbers, commits and verdict, including the ones that lost.
 
 - Round 2 (24 Dec 2026, morning): optimisation of the original build. Baseline `b581f39`,
   merged to master as `9efd16e`. Sources: `results/opt/profile_before.md`,
@@ -17,7 +19,7 @@ in each section; this file is the ledger that explains them.
   pixels untouched. Branch `opt-io`, starting at `8c58d80`. Sources: `results/opt3/changes.csv`,
   the raw `bench4.py` CSVs in `results/opt3/`, and the per-commit messages.
 
-## How to read the numbers
+## how to read the numbers
 
 - **Scaling step** ("rs"): the time spent resampling the decoded pixels, printed by
   `BLOOD_LANCZOS_TIMING=1` as `resample_ms`. **Whole command** ("wall"): the time from
@@ -51,7 +53,7 @@ in each section; this file is the ledger that explains them.
   (1T) and about 10% (8T).
 - Signs: negative = faster, positive = slower.
 
-### Terms used below
+### terms used below
 
 - **Tap / tap window**: to compute one output pixel, Lanczos3 takes a weighted average of
   several nearby input pixels. Each input pixel used is a *tap*, and its weight comes
@@ -79,7 +81,7 @@ in each section; this file is the ledger that explains them.
 - **x86-64-v2/v3/v4**: CPU feature levels. v3 includes AVX2 and is the default target;
   v4 adds AVX-512.
 
-## Summary table
+## summary table: the body count
 
 Round-3 columns give the supervisor's independent figures first, then Gemini Neon's own
 figure in brackets. Both are non-tiny sums against the effective parent unless noted.
@@ -162,7 +164,7 @@ opaque alpha-lane correctness fix `aeac83d`, and the round-2 documentation commi
 ring of rows and the register-accumulated vertical pass in the first implementation; it
 is part of the baseline `b581f39`.
 
-## Round 2: b581f39 to 9efd16e
+## round 2: first blood (b581f39 to 9efd16e)
 
 The round-2 commit messages mostly compare against the baseline `b581f39`, not against
 the direct parent, so for several commits the effect of that one commit alone was not
@@ -324,7 +326,7 @@ size; round 3 does not.
 - Mixed, small effect: 0.985x-1.009x on 1 thread, 1.026x-1.099x on 8 threads
   (`techniques.md` #17). All round-2 tables use plain `blood build`.
 
-### Round-2 ideas evaluated but not implemented
+### round-2 ideas evaluated but not implemented
 
 - Literal-only / RLE-only DEFLATE (fpng style): not used, because diagrams and
   screenshots rely on long-distance matches (`techniques.md` #18).
@@ -332,7 +334,7 @@ size; round 3 does not.
 - Speculative parallel PNG inflate: not implemented; the compressed stream is
   sequential (#20).
 
-## Round 3: ideas from Rust/Zig/C resizers (branch opt-scale, from 9efd16e)
+## round 3: borrowing from the neighbours, Rust/Zig/C resizers (branch opt-scale, from 9efd16e)
 
 Each experiment is one commit measured against its direct parent with alternating runs
 (1 warm-up + 7 rounds; 9def5cd used a 9-round confirmation). Ideas that did not help
@@ -561,7 +563,7 @@ where a commit changed pixels.
   diffs.
 - **Why undone**: no clear effect.
 
-## Independent timing of every round-3 commit (supervisor, clean clone)
+## independent timing of every round-3 commit (supervisor, clean clone)
 
 This section holds the **main figures for round 3**. The supervisor cloned the repo into a clean
 directory, built `9efd16e` and every round-3 technique commit (kept and undone) from source with the
@@ -655,7 +657,7 @@ brackets is Pillow's own decode + resize + encode + write time. Pillow uses one 
 is the fairest comparison: on the non-tiny sum the new build takes 228.3 ms (1T) / 44.2 ms (8T) against
 Pillow's 2,798.5 ms, about 12x / 63x less; old: 257.4 / 47.5 ms.
 
-## Compiler settings (round 3)
+## compiler settings (round 3)
 
 Tested by the supervisor on the `9efd16e` code, one setting at a time, all 12 builds
 timed in one alternating run (5 rounds, 13 cases, 1 and 8 threads). Ratios are the
@@ -684,7 +686,7 @@ off`, CPU x86-64-v3). No setting changed output bytes.
   in `blood build --help`; such checks are controlled in source (`@overflow`).
 - `--dev` was built but not timed: it is the unoptimised debug build.
 
-## Ideas skipped without testing (untested)
+## ideas skipped without testing (untested, and left that way)
 
 These were listed in the research notes but not tried in round 3 so far. Nothing here
 has measured numbers.
@@ -697,10 +699,10 @@ has measured numbers.
 - AVX-512 / VNNI kernels written by hand: outside the x86-64-v3 default target (the v4/native builds above let the compiler use AVX-512 automatically).
 - Horizontal tap-count specialisation for other widths (np == 5, 7, 8): only np == 6 was tried (`9af7f3c`).
 
-### Compiler figures: which set is right
+### compiler figures: which set is right
 
 Two sets of compiler figures were reported. They come from the **same** benchmark run
-(`/tmp/vampir-r3/cc_bench.csv`, 5 rounds); they differ only in how the 13 cases were
+(one compiler benchmark CSV, 5 rounds); they differ only in how the 13 cases were
 combined into one number:
 
 - **Median of the per-case ratios** (each case counts the same): this is the earlier
@@ -725,7 +727,7 @@ same: v4 and native are a few percent faster here but need AVX-512 or this exact
 and generic/v2 lose AVX2 and are about 20-27x slower at scaling. The default stays
 x86-64-v3.
 
-## Final check of the round-3 result (supervisor, clean clone)
+## final check of the round-3 result (supervisor, clean clone)
 
 Final code: `72bf102` (same code as `e9f781d`), on branch `opt-scale`, with the ledger
 commits `959fb28` and `acfae02` and this update on top. Built from a clean clone with
@@ -751,7 +753,7 @@ on 8 threads 63.2 -> 64.2 / 58.8 -> 58.9 ms; these are inside the 8-thread noise
 memory on 8-thread downscales rose by up to 3.5 MiB (see table). A few files grew by a
 few bytes.
 
-## Projects read in round 3 (by DeepSeek V4.1 Flash Free) and what each contributed
+## projects read in round 3 (by DeepSeek V4.1 Flash Free) and what each contributed
 
 - [stb_image_resize2.h](https://github.com/nothings/stb/blob/master/deprecated/stb_image_resize2.h): tap-count-specialised vertical and horizontal kernels (#15, #18), ring padding (#22), zero-coefficient trimming (#23).
 - [zimg AVX2 resize](https://github.com/sekrit-twc/zimg/blob/master/src/zimg/resize/x86/resize_impl_avx2.cpp): specialised/unrolled kernels (#15), 8-row horizontal batching (#20, #21), dual accumulators (#24).
@@ -770,7 +772,7 @@ its reads were the Blood skill, the research notes, the repo and the local Blood
 sources. The 3 web searches and the downloads of source files were all in DeepSeek
 V4.1 Flash Free's research thread.
 
-## Round 4: faster PNG reading and writing (branch opt-io, from 8c58d80)
+## round 4: faster PNG reading and writing (branch opt-io, from 8c58d80)
 
 Target: PNG reading (`decode_ms`) and PNG writing/saving (`encode_ms + write_ms`), plus
 whole-command time (`wall_ms`). Scaling (`src/resample.blood`) was not touched, and
@@ -1126,7 +1128,7 @@ byte identity, and the size rule. Raw data lives in `results/opt3/changes.csv` a
 
 Not listed as a speed technique: `d5a7989` (unit tests for mixed stored+compressed multi-IDAT fallback and varied PNG types: palette, grey, grey+alpha, RGBA, 16-bit, tRNS, Adam7; no expected speed effect).
 
-### Cumulative Round 4 result: `8c58d80` vs final (`d5a7989`, 9 alternating rounds on idle machine)
+### cumulative round 4 result: `8c58d80` vs final (`d5a7989`, 9 alternating rounds on idle machine)
 
 Four kept speed commits: `635a14b` (lighter Balanced LZ77), `d5bff7e` (parallel 2-pass RGB8 unfilter), `7692f24` (SIMD 4-row wavefront + `i16x8` Paeth/Avg fallbacks), and `82bcd47` (single-pass IDAT spans + zero-copy multi-IDAT stored inflate). Idle A/A noise in the same session: `< 0.8%` on read/save/wall (`results/opt3/aa_idle_8c58d80.csv`).
 
@@ -1143,7 +1145,7 @@ Extra multi-IDAT 4,610-chunk case (`syn_many_idat_8k.png -2`, 7 alternating roun
 1T read `41.06 -> 18.59 ms` (`-54.7%`), wall `456.8 -> 434.0 ms` (`-5.0%`), RSS `110.9 -> 74.9 MiB`;
 8T read `44.26 -> 20.14 ms` (`-54.5%`), wall `202.7 -> 181.9 ms` (`-10.3%`), RSS `111.0 -> 76.0 MiB`.
 
-### Final Round 4 correctness check
+### final round 4 correctness check
 
 | Check | Result |
 |---|---|
@@ -1158,7 +1160,7 @@ Extra multi-IDAT 4,610-chunk case (`syn_many_idat_8k.png -2`, 7 alternating roun
 | Peak memory | Within `0.2–0.7 MiB` on benchmark images (`oversize -2` 1T `56.3 -> 56.9` / 8T `69.3 -> 70.1 MiB`); `-36 MiB` on `syn_many_idat_8k` |
 | `unsafe` / checksums / bounds / atomic write | **0 `unsafe`** in `src/`; all CRCs, Adler-32s, bounds checks, and `Fs.write_atomic` intact |
 
-### Round 4 Amendment (24 Dec 2026): keeping the faster saving; per-file 10% limit dropped
+### round 4 amendment (24 Dec 2026): keeping the faster saving; per-file 10% limit dropped
 
 On 24 Dec 2026 William was told that the faster saving cut save time by 23–29% on 8 cores
 but broke the 10% per-large-file limit that the supervisor (Vampir) had chosen, and replied:
@@ -1279,7 +1281,7 @@ All five binaries timed in ONE alternating session (with `8c58d80` A/A pair):
 - **File size**: unchanged (byte-identical).
 - **Verdict**: undone (`load_u32_le(cand) == w4` already rejected hash collisions cheaper than an extra memory load at `cand + best_len`).
 
-### Final Round 4 result after amendment (`5e11fe7` vs `8c58d80`, 9 alternating rounds with A/A pair)
+### final round 4 result after amendment (`5e11fe7` vs `8c58d80`, 9 alternating rounds with A/A pair)
 
 Kept speed commits on `opt-io` (8 total, 7 active on default path + `635a14b` on optional `BLOOD_LANCZOS_COMPRESS=balanced`): `635a14b`, `d5bff7e`, `7692f24`, `82bcd47`, `655622e`, `787f0e4`, `6f31d11`, `51a32ea`. Raw data: `results/opt3/final_amended_vs_8c58d80.csv`.
 
@@ -1302,7 +1304,7 @@ Kept speed commits on `opt-io` (8 total, 7 active on default path + `635a14b` on
 - Amended file-size rule (457 outputs vs `8c58d80`): **PASS** — total `253,635,069 -> 271,031,215` (**`+6.859%`** `<= +10%`), worst any `synthetic/syn_greya16.png x5` (`6,342 -> 14,165`, `+123.35%`), worst >100 KiB `real/ui_tab_picker.png x2` (`486,547 -> 569,409`, **`+17.03%`** `<= ~17%`). Secondary 13-case benchmark set: `14,628,438 -> 16,568,449` (`+13.26%`).
 - `unsafe`: **0** in `src/`; checksums, bounds checks, and atomic write intact. Peak RSS within `0.2–0.7 MiB` on benchmark images (`-36 MiB` on `syn_many_idat_8k`).
 
-### Independent verification of Round 4 (`opt-io` `1d798ed`, supervisor, clean clone, 24 Dec 2026)
+### independent verification of round 4 (`opt-io` `1d798ed`, supervisor, clean clone, 24 Dec 2026)
 
 **Round 4 experiment tally:** **32 experiments** (`#37`–`#68`), of which **8 speed commits** are kept in the final state (`635a14b`, `d5bff7e`, `7692f24`, `82bcd47`, `655622e`, `787f0e4`, `6f31d11`, `51a32ea`) and **24 were undone** (counting the re-applied shallower search `#63` and `#68`). `#38` `Fast` default and `#42` fixed `Up` were undone earlier under the supervisor's original per-file 10% limit and later re-applied and kept (`#64` / `#65`) after William decided to keep the faster saving and the supervisor dropped that per-file limit. Note that `#66` (`6f31d11`, fixed `Up` on all RGB rows after row 0) and `#67` (`51a32ea`, `ffpng`-style zero-residual fast path in `wave8_rgb_up_paeth`) were extra experiments run after the decision, beyond the queued recheck.
 

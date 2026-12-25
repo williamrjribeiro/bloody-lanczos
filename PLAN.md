@@ -1,7 +1,7 @@
-# Plan: Lanczos3 PNG resizer in Blood
+# plan: Lanczos3 PNG resizer in Blood
 
 Lead notes (24 Dec 2026):
-- `blood` is NOT on PATH in the lead's shell; use `/home/box/.local/bin/blood` (Blood 0.0.21, `#ecd70744`).
+- `blood` was NOT on PATH in the lead's shell; Blood 0.0.21 (`#ecd70744`) was used from its install directory.
 - Lead model: Claude Opus 5.5 (`claude-opus-5-5`). Sub-agents: Claude Code sub-agents (Opus 5.5 for Blood code,
   Sonnet 5.6 for scripts/data), each in its own git worktree when it compiles Blood. At most 4 at once.
 - `CLAUDE.md` is a symlink, and `blood` refuses to load a package that contains symlinks, so all Blood sources live

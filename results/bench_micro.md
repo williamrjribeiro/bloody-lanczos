@@ -1,4 +1,6 @@
-# Micro-benchmarks (`blood bench`)
+# micro-benchmarks (`blood bench`)
+
+Micro-benchmarks of decode, resample and encode on their own.
 
 Source: `src/bench.blood`. Inputs are synthetic and built in memory (deterministic): a 1920x1080
 opaque photo-like image (sinusoid gradients, hard-edged blocks, xorshift noise) and a 512x512 image

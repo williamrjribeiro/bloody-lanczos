@@ -1,4 +1,4 @@
-# Cross-implementation Lanczos3 PNG resize benchmark
+# cross-implementation Lanczos3 PNG resize benchmark (partial smoke run)
 
 > **PARTIAL / SMOKE RUN** — this run covered 1 case(s) and thread setting(s) [1, 8], not the full default matrix (10 cases, 1 and 8 threads). Do not use these numbers as the final benchmark.
 

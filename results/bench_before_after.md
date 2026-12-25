@@ -1,4 +1,6 @@
-# Bottleneck and fix: before / after
+# bottleneck and fix: before / after
+
+What was slow, what was done about it, and what the stopwatch said afterwards.
 
 ## What was slow
 

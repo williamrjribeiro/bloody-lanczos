@@ -1,4 +1,4 @@
-# Brief: Lanczos3 PNG resizer in Blood
+# brief: Lanczos3 PNG resizer in Blood
 
 William's request (24 Dec 2026): "Can you write an png image resizer tool that supports only Lanczos3 algorithm.
 The tool accepts only two argument : the image full path, and one of [2,3,4,5,-2,-3,-4,-5] used for the scaling factor.
@@ -18,7 +18,7 @@ parallel. You may use a cheaper Claude model (e.g. Sonnet) for well-specified su
 Claude Code. Every agent that writes Blood must read the Blood skill first (see AGENTS.md).
 
 At the start of your work, record in your notes (and later in the README): whether `blood` is on PATH in your shell
-(else use /home/box/.local/bin/blood), and which model you are running as (the default is labelled Opus 5.5).
+(otherwise note where the `blood` binary lives), and which model you are running as (the default is labelled Opus 5.5).
 
 ## Behaviour of the tool
 - Exactly two arguments: an ABSOLUTE path to a PNG, and one of 2, 3, 4, 5, -2, -3, -4, -5. Anything else (wrong argument
@@ -47,7 +47,7 @@ At the start of your work, record in your notes (and later in the README): wheth
   `blood lint`.
 
 ## Test images
-Look in William's coding projects under /workspace (e.g. open-guitar-tabs, scotty, glycerine, amor-de-ganga,
+Look in William's other coding projects on the machine (e.g. open-guitar-tabs, scotty, glycerine, amor-de-ganga,
 chart-mockups, ogt-xa3.1-shots, solid2-shots, chord-keyframes, tutorial-visual-breakdown, glycerine-player*.png) for a
 varied set: small icons, screenshots, large images, transparent ones, greyscale or palette if any exist. COPY them into
 the project (e.g. testdata/real/) and work only on the copies. Never run the tool on originals, because it saves beside

@@ -1,4 +1,6 @@
-# Pillow benchmark
+# pillow benchmark
+
+Pillow's timings, the reference every other number is measured against.
 
 - Python 3.13.5, Pillow 13.0.0
 - CPU: Intel(R) Xeon(R) Processor (8 logical CPUs)

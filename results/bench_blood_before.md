@@ -1,6 +1,8 @@
-# Blood benchmark
+# blood benchmark
 
-- Binary: `/workspace/blood-lanczos/.claude/worktrees/agent-ac922bf4a758193cb/bin/blood_lanczos_before`; blood 0.0.21 (#ecd70744, store vintage #84dcf744)
+The same early timings, from before the speed work. Kept as a record.
+
+- Binary: `bin/blood_lanczos_before` (built in a separate git worktree); blood 0.0.21 (#ecd70744, store vintage #84dcf744)
 - CPU: Intel(R) Xeon(R) Processor (8 logical CPUs)
 - Load average at start: 1.23 3.48 3.47
 - 5 timed runs per case after one warm-up, one process each. MB = MiB.

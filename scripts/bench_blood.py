@@ -52,7 +52,7 @@ def measure(argv, env):
 
 
 def find_blood():
-    for c in (shutil.which("blood"), "/home/box/.local/bin/blood"):
+    for c in (shutil.which("blood"), os.path.expanduser("~/.blood/bin/blood"), os.path.expanduser("~/.local/bin/blood")):
         if c and os.access(c, os.X_OK):
             return c
     return None

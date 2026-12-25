@@ -1,4 +1,6 @@
-# Benchmark machine and toolchain
+# benchmark machine and toolchain
+
+The machine the cross-implementation benchmark ran on, scrubbed of anything that identifies it.
 
 - Generated: 2026-12-25 20:54:45 (local time; host-identifying values scrubbed)
 - CPU: Intel(R) Xeon(R) Processor

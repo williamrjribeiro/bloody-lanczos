@@ -1,4 +1,8 @@
-# blood_lanczos: a Lanczos3-only PNG resizer in Blood
+# bloody-lanczos
+
+**a stupidly fast Lanczos3 PNG resizer, written in [Blood](https://blood-lang.org).**
+
+as rust is to robots, blood is to man. and man, apparently, wanted his screenshots bigger.
 
 ```
 blood_lanczos /absolute/path/photo.png FACTOR      # FACTOR is one of 2 3 4 5 -2 -3 -4 -5
@@ -8,20 +12,63 @@ blood_lanczos /absolute/path/photo.png FACTOR      # FACTOR is one of 2 3 4 5 -2
 `photo_x2.png` (or `photo_div2.png`, `photo_x5.png`, ...), and its path is printed on stdout. The source is only ever
 read. Running again replaces the tool's earlier output (written to a temporary sibling file, then renamed).
 
-## Build, test and run
+No flags, no config file, no surprises. Two arguments, one algorithm, zero `unsafe`.
 
-Blood 0.0.21 is needed. In the shell this was built in, `blood` was **not** on PATH, so `/home/box/.local/bin/blood` was used:
+## the blood count
+
+Geometric mean of whole-command median times across the 10 default cases, 7 measured rounds in alternating order
+after 1 warm-up. Sorted fastest first. Each thread column has its own `1.0x`, and that `1.0x` is the fastest tool
+in the column: Blood Fast. Lower is better, and `3.9x` means "took 3.9 times as long".
+
+| implementation | version | 1T | 1T vs fastest | 8T | 8T vs fastest | output (KiB, geomean) | closeness to Pillow (worst max / % >1) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| **Blood Fast** | Blood 0.0.21 | **21.2 ms** | **1.0x** | **12.6 ms** | **1.0x** | 278.8 | 3 / 0.51% |
+| Blood balanced | Blood 0.0.21 | 27.1 ms | 1.3x | 14.1 ms | 1.1x | 267.0 | 3 / 0.51% |
+| C libvips (upscales use bicubic) | 8.19.0 | 83.3 ms | 3.9x | 69.4 ms | 5.5x | 476.0 | 27 / 4.79% |
+| Rust pic-scale | 0.7.18 | 98.6 ms | 4.7x | 100.3 ms | 7.9x | 267.4 | 10 / 0.46% |
+| Rust fast_image_resize | 6.2.0 | 105.3 ms | 5.0x | 102.7 ms | 8.1x | 265.9 | 26 / 0.55% |
+| Rust image | 0.25.10 | 162.6 ms | 7.7x | 161.1 ms | 12.8x | 247.6 | 28 / 0.51% |
+| Pillow (reference) | 13.0.0 | 302.4 ms | 14.3x | 302.8 ms | 24.0x | 262.8 | 0 |
+| Zig zignal (not equivalent Lanczos3) | 0.9.1 | 393.9 ms | 18.6x | 393.1 ms | 31.2x | 719.9 | 255 / 17.1% |
+
+Times are whole-command wall time, so PNG decoding and encoding are in the blood too. Read the caveats before you
+declare victory on anyone's behalf:
+
+- **The Rust rows are mostly a PNG encoder.** The Rust wrappers share the `image` crate's single-threaded PNG
+  encoder. On `syn_photo_640x480` x2, re-encoding the output alone took about 350 ms of a roughly 355 ms
+  `fast_image_resize` command, which is why 8 threads barely move the Rust numbers. Those rows measure the whole
+  command with that wrapper, not the resizer kernels alone.
+- **libvips only downscales with Lanczos3.** Its upscales (x2 and x4) go through `vips_affine` with bicubic
+  interpolation, and it does not premultiply alpha.
+- **zignal is not equivalent Lanczos3.** Its `.lanczos` is a 2D 6x6 kernel that leaves border pixels unset
+  (zero-filled by the wrapper) and drifts far from Pillow. It is timed, and labelled honestly.
+- **stb_image_resize2 is excluded** because it has no Lanczos filter.
+- **Noise:** the A/A check (`blood_fast` against itself under a second label) had a 2.91% median absolute
+  difference (9.33% max). Differences smaller than that are weather, not skill.
+- **Pillow** includes about 45-55 ms of Python start-up in its whole-process time.
+
+Machine: Intel Xeon, 8 cores, 15.63 GiB RAM, Debian 13, Linux 6.12.113+, KVM, ext4. Full per-case tables (fastest
+first, with `ms` and `vs fastest`), sizes, peak memory and raw data:
+[`results/compare/summary.md`](results/compare/summary.md) and
+[`results/compare/runs.csv`](results/compare/runs.csv). How to reproduce it, and where to get each third-party
+tool: [`bench/compare/README.md`](bench/compare/README.md). Every speed trick tried, kept or drained:
+[`OPTIMIZATIONS.md`](OPTIMIZATIONS.md).
+
+## summon it from a fresh clone
+
+You need Blood 0.0.21 ([install it](https://github.com/anomalyco/blood)). If `blood` is not on your PATH, add the
+directory that holds it; the installer puts it in `~/.blood/bin`:
 
 ```sh
-export PATH=/home/box/.local/bin:$PATH
+export PATH="$HOME/.blood/bin:$PATH"         # only if blood is not already on PATH
 blood check && blood lint && blood test      # 70 Blood tests
 blood build -o bin/blood_lanczos             # release (optimised) build
 bin/blood_lanczos "$PWD/examples/logo_eof_softalpha.png" 2
 blood bench                                  # micro-benchmarks in src/bench.blood
 ```
 
-Built by a lead agent running Claude **Opus 5.5** (`claude-opus-5-5`) in T3 Code, which directed Claude Code sub-agents (see
-"How it was built"). Sources are in `src/` (`src: "src"` in `package.blood`), because `CLAUDE.md` is a symlink and `blood`
+It was built by a lead agent running Claude **Opus 5.5** (`claude-opus-5-5`) in T3 Code, which directed Claude Code sub-agents (see
+"how it was made"). Sources are in `src/` (`src: "src"` in `package.blood`), because `CLAUDE.md` is a symlink and `blood`
 refuses to load a package folder that contains one.
 
 | file | contents |
@@ -36,11 +83,11 @@ refuses to load a package folder that contains one.
 | `src/bench.blood` | `blood bench` functions (decode / resample / encode separately, synthetic in-memory images) |
 | `scripts/` | Python harness: Pillow comparison, invalid inputs, benchmarks, exact model, test image generator |
 | `results/` | the committed reports (`results/opt/` holds the optimisation profile, techniques log, and before/after/Pillow tables) |
-| `OPTIMIZATIONS.md` | human-readable log of every speed technique tried in rounds 2, 3 and 4, kept or undone, with results |
+| `OPTIMIZATIONS.md` | the ledger of every speed technique tried in rounds 2, 3 and 4, kept or undone, with results |
 | `results/opt2/changes.csv` | raw per-commit round-3 ledger data (one row per commit) |
 | `results/opt3/changes.csv` | raw per-commit round-4 ledger data (one row per commit) |
 
-## Reference implementation and licence
+## the reference, and its bloodline
 
 The reference is **Pillow 13.0.0** (tag `13.0.0`, commit `293218ad059d994baf1777d882911bed6a49704a`), file
 `src/libImaging/Resample.c` (the `lanczos_filter`, `precompute_coeffs`, `ImagingResampleHorizontal/Vertical`
@@ -58,7 +105,7 @@ handling are different, so it is not a port (see below). It does not bind to C a
 `resize`/`resample`. PNG **decoding and encoding** use Blood's own `pkg/image` (v0.0.21, `image.png_decode(...,
 .Libpng)` and `image.png_encode`).
 
-## Design
+## design
 
 **Lanczos3, as in the reference.** The kernel is `L(x) = sinc(x)·sinc(x/3)` on [-3, 3). For each axis,
 `scale = in/out` and `filterscale = max(scale, 1)`, so the support of 3·filterscale is **widened when downscaling** and the
@@ -79,17 +126,17 @@ whose size does not change is copied, not filtered.
 coloured fringes even when the hidden colour under α = 0 is black or bright green. `examples/syn_rgba_soft_hidden_green*`
 shows this, and the test "premultiplication proof" checks it.
 
-**Speed.** Zero `unsafe` blocks across the entire codebase; all low-level performance helpers are safe Blood using `std.simd` and scoped `@overflow(wrap)` annotations:
+**speed.** Zero `unsafe` blocks across the entire codebase; all low-level performance helpers are safe Blood using `std.simd` and scoped `@overflow(wrap)` annotations:
 - **Multi-core parallelism (`std.tasks.PoolTasks`):** uses all available CPU cores by default (override with `BLOOD_THREADS=1` for single-threaded runs; tiny images `<32 KiB` raw / `<65,536` pixels bypass threading with zero pool overhead). 1-thread and 8-thread runs produce **SHA-256 byte-identical** PNGs.
 - **Resampling (`src/resample.blood`):** 4-way unrolled `u8x32` opacity scan (skipped when IHDR color type is 0/2 without `tRNS`), SIMD `u8x16 -> i32x8 -> f32x8` premultiply/widen (direct RGB8 widening without RGBA8 input expansion), 256-bit `f32x8` paired-tap horizontal pass batched 4 source rows at a time, and a fused vertical + unpremultiply pass keeping 8 pixels (`4 × f32x8`) in YMM registers straight to 2-swizzle `u8x16` byte packing.
 - **Fused stripe pipeline & parallel PNG encoder (`src/pngenc.blood`):** on large opaque images, each of up to 16 dynamic work-stealing stripes (`std.tasks.par_map_dynamic`) resamples into two L1-hot `ow * 4`-byte rolling row buffers (`std.mem.swap`), filters opaque RGB rows after row 0 with `try_same_row_tag` + fixed `Up` (`filter_rgb_direct` -> `image.png.filter_rgb_bulk_sub`, with full 5-filter scoring on row 0 and RGBA stripes) into a reusable `<=512 KiB` L2-resident chunk buffer, and compresses by default with the `Fast` 2-way `hash4` + 1-way `hash3` + 1-step lazy 32,768-token Dynamic Huffman matcher (set `BLOOD_LANCZOS_COMPRESS=balanced` for the optional smaller-file `Balanced` 15-bit 4-byte hash-chain matcher: depth 6, `max_lazy = 8`, `nice_len = 64`, `max_insert = 16`, 12,288-token blocks) with RFC 1951 sync-flush stitching and associative `adler32_combine`. This eliminates both the full-frame RGBA8 output buffer (144–225 MB on big upscales) and the full-frame filtered raster buffer (108–169 MB).
 - **Direct RGB8 PNG decode (`src/pngdec.blood`):** for non-interlaced 8-bit RGB8 inputs without `tRNS`, skips redundant CRC-32 re-checking (already verified by `pngio.scan`), streams stored multi-IDAT files directly into `raw` without a gather copy, inflates compressed streams into `h * (1 + 3*w)` bytes, and unfilters in-place in parallel across `None`/`Sub` restart rows (`unfilter_rgb_inplace_par`) using an 8-row `u8x32` mixed `Up`/`Paeth` diagonal wavefront with a zero-residual copy-above fast path plus 4-row and `i16x8` SIMD fallbacks, avoiding row compaction and RGB8→RGBA8 expansion.
 - **Low-level idioms explained:** `@overflow(wrap)` is confined strictly to wrapping SIMD/bit-twiddling/hash/Huffman helpers (keeping outer loop counters non-wrapping so Blood's prover and LLVM eliminate bounds checks); `[0u8; 32]` stack staging arrays in `f32x8_bits` / `store_low_bytes` / `pack_pair16` are zero-cost bitcasts eliminated by LLVM SROA (idiom from Blood's `pkg/image`).
 
-**Output size.** Factor `k > 0` gives `n·k`. Factor `−k` gives `max(1, ⌊(2n + k) / 2k⌋)`, i.e. `n/k` rounded to the
+**output size.** Factor `k > 0` gives `n·k`. Factor `−k` gives `max(1, ⌊(2n + k) / 2k⌋)`, i.e. `n/k` rounded to the
 nearest integer with halves rounded up, and never below 1 pixel. Examples: 433 → /2 → 217, 16 → /5 → 3, 1 → /5 → 1.
 
-**Errors.** Each error gives one line on stderr starting `blood_lanczos: error: `, a non-zero exit code, and no output or
+**errors.** Each error gives one line on stderr starting `blood_lanczos: error: `, a non-zero exit code, and no output or
 temporary file.
 - **Exit 2 (usage errors):** wrong argument count, relative path, name not ending in `.png` (any case), or a factor that
   is not exactly one of the eight strings (`1 0 6 -1 +2 02 2.0 x ""` are all refused). A usage line follows the error.
@@ -122,13 +169,14 @@ temporary file.
 | animated PNG (`acTL`) | **refused** (`unsupported PNG: animated PNG`); we would otherwise drop frames silently |
 | > 4096 chunks (libpng's 8 KiB IDATs) | supported (tested on a 4610-chunk file) |
 
-## Test images
+## test images
 
-- **Real images:** `testdata/real/` holds 14 **copies** of images from local coding projects (icons, logos with soft
+- **Real images:** `testdata/real/` holds 14 **copies** of images from other coding projects (icons, logos with soft
   alpha, UI screenshots, greyscale chart strips, a diagram, a poster, and one 17 MP diagram that is too large for any
   upscale). Each was viewed first, and none shows private material.
-- **Git-ignored copies:** the 2 large ones live in `testdata/real/big/`, which is git-ignored.
-  `scripts/fetch_real_testdata.sh` restores them on this machine and checks their sha256.
+- **Git-ignored copies:** the 2 large ones live in `testdata/real/big/`, which is git-ignored, so a fresh clone does
+  not have them. `scripts/fetch_real_testdata.sh` checks the sha256 of whatever is present and restores a missing
+  file only if you point `REAL_TESTDATA_SRC` at a directory holding the originals; otherwise it reports them missing.
 - **Synthetic images:** 44 files in `testdata/synthetic/syn_*`, generated by `scripts/make_synthetic.py`:
   - every colour type and bit depth, plus tRNS variants;
   - Adam7 images;
@@ -139,10 +187,10 @@ temporary file.
   `--big` also generates the git-ignored 4610-IDAT file.
 - **Invalid inputs:** 8 files in `testdata/invalid/`.
 
-`testdata/MANIFEST.md` lists origin, type and checksum for each file. The tool is only ever run on copies under
+`testdata/MANIFEST.md` lists what each file is and its checksum. The tool is only ever run on copies under
 `results/tmp/`.
 
-## Correctness
+## correctness: the blood test
 
 ```sh
 python3 scripts/run_factors.py  $PWD/bin/blood_lanczos testdata/synthetic testdata/synthetic/big testdata/real testdata/real/big
@@ -174,7 +222,7 @@ bash    scripts/invalid_inputs.sh $PWD/bin/blood_lanczos
 | synthetic (incl. the many-IDAT file) | 349 | 323 | 3 | 0.78 | 0.104 |
 | **all** | **457** | **427** | **3** | 0.78 | 0.093 |
 
-**30 cases fail the gate, and the README does not hide them.** Every one is a transparent or palette image, or a tiny
+**30 cases fail the gate, and this README does not hide them.** Blood is honest about its spills. Every one is a transparent or palette image, or a tiny
 output (16x16 → 3x3, where one value is 11 % of the image). One is a checkerboard tie. `results/explain.md` shows the
 cause with evidence:
 
@@ -211,7 +259,7 @@ The Blood tests also check the maths without Pillow:
 
 Two of these tests were deliberately broken to show they catch a kernel that is not widened.
 
-## Performance
+## performance against its own past
 
 **Where these numbers come from:** alternating runs (1 warm-up + 5–7 rounds per case, medians, `results/opt/bench_after.md`) comparing the original single-threaded baseline (`b581f39`), the optimized `opt-neon` release build (`blood build -o bin/blood_lanczos`) on **1 thread** (`BLOOD_THREADS=1`) and **8 threads** (default `Balanced` compression, plus optional `BLOOD_LANCZOS_COMPRESS=fast`), and **Pillow 13.0.0** (single-threaded, zlib 1.3.1).
 
@@ -240,15 +288,15 @@ Two of these tests were deliberately broken to show they catch a kernel that is 
 - `diagram_sequence_dark x4`: decode `9.8 → 7.5 → 7.5`, resample `258.2 → 81.3 → 14.5`, encode `367.5 → 177.9 → 31.9`, wall `647.3 → 282.1 → 70.6` (**9.16×**; peak RSS `245.4 → 37.5 MiB`, size **0.991×** old / **0.968×** Pillow).
 - `oversize_c4_components /2`: decode `66.1 → 48.7 → 45.8`, resample `155.9 → 53.9 → 12.1`, encode `44.4 → 17.1 → 4.5`, wall `271.5 → 128.1 → 71.3` (**3.81×**; peak RSS `85.8 → 65.8 MiB`, size **0.974×** Pillow).
 
-**Optimisation log:** every technique tried so far, kept or undone, with its measured effect, is in [`OPTIMIZATIONS.md`](OPTIMIZATIONS.md).
+**optimisation log:** every technique tried so far, kept or undone, with its measured effect, is in [`OPTIMIZATIONS.md`](OPTIMIZATIONS.md).
 
 **Techniques summary** (full public Blood codebase survey + catalogue of kept vs rejected experiments in `results/opt/techniques.md`):
 - **Helped:** SIMD `u8x16 -> f32x8` premultiply + opaque fast path; 256-bit `f32x8` paired-tap 4-row batched horizontal pass; fused vertical + unpremultiply with 6-tap kernel and 2-swizzle byte packing (`blood bench` 1080p ×2 single-threaded `61.4 → 25.7 ms`); `PoolTasks` multi-core parallelism + `par_map_dynamic(..., 1)` dynamic work-stealing (from `zaydiscold/gyrase`); parallel sync-flushed `Balanced` 4-byte hash-chain + O(1) 3-byte hash + lazy DEFLATE (`adler32_combine`); fused L1-hot 2-row + L2-hot ≤512 KiB chunk streaming; stride-sampled PNG row filtering; direct strided RGB8 PNG decode with 8-row mixed `Up`/`Paeth` AVX2 diagonal wavefront.
 - **Did not help (reverted):** Q14/Q7 `i16x16.madd` (`VPMADDWD`) fixed-point resampler (2.5–3.1× slower than 4-way unrolled `f32x8` AVX2 FMA); pre-packed `Vec<simd<f32, 8>>` tap weights (neutral/0.96–1.00× due to 4× larger L1d footprint); aggressive LZ77 miss-skip (negligible speed gain, +1.5% size).
 
-## Cross-implementation benchmark
+## cross-implementation benchmark
 
-`bench/compare/` holds a reproducible comparison of the Blood resizer against
+The table at the top of this README comes from `bench/compare/`, a reproducible comparison of the Blood resizer against
 other Rust, Zig and C Lanczos3 PNG resizers (plus Pillow as reference), using
 only synthetic images and whole-process timing. See
 [`bench/compare/README.md`](bench/compare/README.md) for how to obtain the
@@ -277,7 +325,7 @@ not a measure of the resizers alone. libvips upscales use bicubic interpolation,
 not Lanczos3. zignal's `.lanczos` is a 2D 6x6 kernel that leaves border pixels
 unset and differs strongly from Pillow, so it is not an equivalent Lanczos3.
 
-## Known limits
+## known limits (nobody is immortal)
 
 - The output is always 8 bits per channel and RGB/RGBA. 16-bit precision is not kept, and grey or palette inputs are
   not written back as grey or palette.
@@ -296,7 +344,7 @@ unset and differs strongly from Pillow, so it is not an equivalent Lanczos3.
   link is replaced, never its target.
 - An invalid `tRNS` is refused. libpng and Pillow would ignore it.
 
-## How it was built
+## how it was made
 
 The lead agent wrote `PLAN.md` (the contracts, the decisions, and the tolerance, fixed before any results) and the
 resample stub. It then merged and checked the sub-agents' work and wrote this README. The sub-agents were Claude Code
@@ -311,4 +359,4 @@ sub-agents, at most 4 at a time:
   4096 chunks, the encoder's row-bytes limit was not checked up front, and a crafted IHDR trapped on overflow. It also
   found spec gaps (trailing data, grey iCCP, the stdout message, tRNS) and gaps in test coverage.
 
-Git is local only, with unsigned commits and no remote.
+Commits are unsigned. Write with blood, and you will experience that blood is spirit.

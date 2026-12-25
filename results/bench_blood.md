@@ -1,6 +1,8 @@
-# Blood benchmark
+# blood benchmark
 
-- Binary: `/workspace/blood-lanczos/bin/blood_lanczos`; blood 0.0.21 (#ecd70744, store vintage #84dcf744)
+Early whole-command timings of the Blood resizer. Kept as a record.
+
+- Binary: `bin/blood_lanczos`; blood 0.0.21 (#ecd70744, store vintage #84dcf744)
 - CPU: Intel(R) Xeon(R) Processor (8 logical CPUs)
 - Load average at start: 1.19 26.68 35.52
 - 5 timed runs per case after one warm-up, one process each. MB = MiB.

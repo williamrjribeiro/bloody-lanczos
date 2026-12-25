@@ -1,10 +1,12 @@
-# Baseline Profile (Before Optimization — `master` at `b581f39`)
+# baseline Profile (Before Optimization — `master` at `b581f39`)
+
+Where the time went before anyone tried to make it faster.
 
 Measured on `opt-neon` branched from `b581f39`, 24 Dec 2026.
 - Machine: Intel Xeon (Sapphire/Emerald Rapids class, family 6 model 207), 8 vCPUs (AVX2+FMA, x86-64-v3), 16 GiB RAM, no swap, Linux 6.12.113+.
 - Compiler: Blood 0.0.21 (`#ecd70744`), release build (`blood build`), single-threaded.
 - Method: 1 warm-up + 5 timed runs per case on copies under `results/tmp/prof/`, medians reported in ms.
-- Baseline column (`base wall` + `base dec / rs / enc / wr`) is the unmodified binary `/workspace/blood-lanczos-opt/blood_lanczos-b581f39` with `BLOOD_LANCZOS_TIMING=1`.
+- Baseline column (`base wall` + `base dec / rs / enc / wr`) is the unmodified `b581f39` binary with `BLOOD_LANCZOS_TIMING=1`.
 - Sub-stage columns come from a temporary instrumented build replicating the exact `b581f39` code paths (`pngio.read`, `pngio.scan` + `check_output`, `pngio.decode`, `resize_rgba` sub-stages, `image.png.encode` filtering loop vs `image.png.compress_rows` + framing + `insert_after_ihdr`, and `pngio.write`).
 
 ## Whole-command and per-stage split (medians, ms)

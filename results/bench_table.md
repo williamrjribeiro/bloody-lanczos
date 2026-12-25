@@ -1,4 +1,6 @@
-# Blood vs Pillow (medians, ms)
+# blood vs Pillow (medians, ms)
+
+Blood against Pillow, side by side.
 
 Blood total is whole-process wall time; Pillow total excludes interpreter start-up. ratio = Blood / Pillow. Method: see bench_blood.md and bench_pillow.md.
 

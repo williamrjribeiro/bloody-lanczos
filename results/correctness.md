@@ -1,4 +1,6 @@
-# Correctness vs Pillow 13.0.0 LANCZOS
+# correctness vs Pillow 13.0.0 LANCZOS
+
+Pixel by pixel against Pillow. The misses are listed, not buried.
 
 Differences in 8-bit premultiplied space; straight_* = straight RGB on pixels opaque in both (not gated).
 

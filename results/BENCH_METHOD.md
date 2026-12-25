@@ -1,4 +1,6 @@
-# Benchmark method
+# benchmark method
+
+How the blood was drawn: the method behind the numbers below.
 
 ## Machine and versions
 

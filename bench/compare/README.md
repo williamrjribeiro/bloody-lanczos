@@ -1,13 +1,24 @@
-# Cross-implementation Lanczos3 PNG resize benchmark
+# cross-implementation benchmark: who bleeds fastest
 
 This directory holds the scripts and wrappers for comparing `bin/blood_lanczos`
 with other Rust, Zig and C Lanczos3 PNG resizers, plus Pillow as the reference.
 The resizer sources and `bin/blood_lanczos` are not modified by this benchmark.
+Everyone gets the same PNGs, the same factors and the same stopwatch. No favourites,
+except that the stopwatch is honest.
 
-## Quick run
+## quick run
+
+First build the Blood binary from the repository root (Blood 0.0.21; if `blood` is not
+on your PATH, add the directory that holds it, for example `~/.blood/bin`):
 
 ```sh
-# From the repository root.  Tool paths below are examples; use your own paths.
+blood build -o bin/blood_lanczos
+```
+
+Then, still from the repository root. The tool paths below are examples; use your own.
+Any implementation whose toolchain or source is missing is skipped with a clear message.
+
+```sh
 export CARGO_HOME=/path/to/cargo-cache
 export CARGO_OFFLINE=1                 # optional; default is offline when CARGO_HOME is set
 export CARGO=/path/to/newer/cargo      # optional if cargo is on PATH
@@ -18,17 +29,17 @@ export VIPS=/path/to/vips-install      # prefix containing lib/libvips.so* and b
 
 python3 bench/compare/run_compare.py   # writes results/compare/{runs.csv,summary.md,build_info.json}
 python3 bench/compare/machine_info.py  # writes results/compare/machine.md
+```
 
 To rewrite `summary.md` from an existing `runs.csv` without rerunning timings:
 
 ```sh
 python3 bench/compare/run_compare.py --render-only
 ```
-```
 
 `run_compare.py` builds the wrappers under `results/tmp/compare-build/`
 (git-ignored) and skips any implementation whose toolchain/source is missing,
-printing a clear message and continuing.  A short smoke run can be made with:
+printing a clear message and continuing. A short smoke run can be made with:
 
 ```sh
 python3 bench/compare/run_compare.py \
@@ -41,7 +52,7 @@ synthetic images × factors × both thread settings, with one discarded warm-up
 and seven measured rounds per implementation (at least 7 measured rounds are
 enforced).
 
-## What is measured
+## what is measured
 
 - **Work:** `<impl> INPUT.png FACTOR OUTPUT.png` in one fresh process:
   read PNG, decode, Lanczos3 resize, encode PNG, write `OUTPUT.png`.
@@ -61,7 +72,7 @@ enforced).
   with sharp edges) and `syn_rgba_soft_640x480` (RGBA, soft alpha with hidden
   bright-green RGB outside the shape).
 - **Factors:** default 2, 4, -2 (the 1600x1200 image uses 2, -2 to keep zignal's
-  2D 6x6 kernel runs bounded).  Factor 5 is supported with
+  2D 6×6 kernel runs bounded). Factor 5 is supported with
   `--factors 2,4,5,-2`.
 - **Closeness:** 8-bit premultiplied RGBA difference against Pillow's LANCZOS
   output for the same input/factor: max abs diff, mean abs diff, and % of all
@@ -69,18 +80,23 @@ enforced).
 - **Sizes:** output file size in bytes (KiB in the summary).
 - **A/A pair:** `blood_fast` and `blood_fast_aa` run the same binary with the
   same options under two labels; their spread estimates run-to-run noise.
+- **Report order:** timing tables in `summary.md` list implementations fastest
+  first. Each row shows the absolute median in ms and a multiplier, where `1.0x`
+  is the fastest implementation in that case and thread setting (the A/A
+  duplicate is never the reference). The geometric-mean comparison is sorted by
+  8-thread geomean, fastest first.
 
-## Implementation wrappers and thread controls
+## implementation wrappers and thread controls
 
-All wrappers use `<wrapper> INPUT.png FACTOR OUTPUT.png`.  The Rust wrappers
+All wrappers use `<wrapper> INPUT.png FACTOR OUTPUT.png`. The Rust wrappers
 share `wrappers/rust/src/lib.rs` for PNG decode/encode (`image` 0.25.10's
 `PngEncoder`: flate2/miniz_oxide level 6, adaptive filtering) and output the
-same rule/size.  Rust sources are pinned in `wrappers/rust/Cargo.toml` and
+same rule/size. Rust sources are pinned in `wrappers/rust/Cargo.toml` and
 `Cargo.lock`.
 
 | label | wrapper / build | Lanczos3 | alpha premultiplied? | threads |
 |---|---|---|---|---|
-| `blood_fast` | `bin/blood_lanczos` (prebuilt; no build) | own Blood Lanczos3, f32 premul, widened downscale | yes | `BLOOD_THREADS=1\|8` |
+| `blood_fast` | `bin/blood_lanczos` (build it first with `blood build -o bin/blood_lanczos`) | own Blood Lanczos3, f32 premul, widened downscale | yes | `BLOOD_THREADS=1\|8` |
 | `blood_balanced` | same binary, `BLOOD_LANCZOS_COMPRESS=balanced` | same | yes | `BLOOD_THREADS=1\|8` |
 | `blood_fast_aa` | same binary/options as `blood_fast` (A/A) | same | yes | `BLOOD_THREADS=1\|8` |
 | `rust_fast_image_resize` | `wrappers/rust/src/bin/fir_resize.rs`; `cargo build --release --locked --bins`; crate feature `rayon` | `fast_image_resize` 6.2.0 `Convolution(Lanczos3)` | yes (`mul_div_alpha=true` default) | resizer uses rayon via `RAYON_NUM_THREADS=1\|8`; PNG I/O single-threaded |
@@ -91,54 +107,52 @@ same rule/size.  Rust sources are pinned in `wrappers/rust/Cargo.toml` and
 | `python_pillow` | `wrappers/pillow_resize.py` (system Pillow 13.0.0) | `Image.Resampling.LANCZOS` | yes (internal RGBa) | all single-threaded; whole-process time includes Python start-up |
 
 The Blood wrapper-less native invocation and all non-Pillow wrapper binaries
-add only process-exec overhead (~1 ms).  Pillow's whole-process time includes
-roughly 45–55 ms of Python interpreter start-up and imports.  PNG codec
+add only process-exec overhead (~1 ms). Pillow's whole-process time includes
+roughly 45–55 ms of Python interpreter start-up and imports. PNG codec
 settings differ per implementation and are part of the whole-job timing; they
 are listed in `results/compare/summary.md`.
 
 ### Rust toolchain note
 
 The pinned crates require Rust >= 1.87 (`fast_image_resize`), >= 1.88
-(`image`) and >= 1.89 with edition 2024 (`pic-scale`).  The system Rust 1.85.1
-cannot compile them; point `CARGO`/`RUSTC` at a newer toolchain.  If the bench
-workspace supplies a newer Rust tarball (for example `tools/rust.tar.xz` under
-the task's external work directory), extract it outside the repo and set
-`CARGO` and `RUSTC` to its binaries.  `run_compare.py` passes `--offline` by
-default when `CARGO_HOME` is set (use `CARGO_OFFLINE=0` to allow network if
-crates are not pinned in the local cache).
+(`image`) and >= 1.89 with edition 2024 (`pic-scale`). An older toolchain such
+as Rust 1.85 cannot compile them; point `CARGO`/`RUSTC` at a newer one, or
+install a current stable Rust. If you have a newer Rust tarball, extract it
+outside the repo and set `CARGO` and `RUSTC` to its binaries. `run_compare.py`
+passes `--offline` by default when `CARGO_HOME` is set (use `CARGO_OFFLINE=0`
+to allow network if crates are not pinned in the local cache).
 
-### Getting each third-party implementation
+### getting each third-party implementation
 
 The benchmark does not vendor or copy third-party source into this repository.
 
 - **Rust crates (`fast_image_resize` 6.2.0, `image` 0.25.10, `pic-scale`
   0.7.18, transitive `png` 0.18.1):** from crates.io, pinned by
-  `wrappers/rust/Cargo.toml`/`Cargo.lock`.  With network: `cargo fetch` (or
-  just run the script without `CARGO_OFFLINE`).  Offline/pre-fetched: set
+  `wrappers/rust/Cargo.toml`/`Cargo.lock`. With network: `cargo fetch` (or
+  just run the script without `CARGO_OFFLINE`). Offline/pre-fetched: set
   `CARGO_HOME` to a cache containing those crates and `CARGO_OFFLINE=1`.
-- **Zig / zignal 0.9.1:** point `ZIG` at Zig 0.17.1 (for example the
-  `zig-x86_64-linux-0.17.1` directory under the bench workspace) and
+- **Zig / zignal 0.9.1:** point `ZIG` at a Zig 0.17.1 binary and
   `ZIGNAL_SRC` at the zignal 0.9.1 source root (the directory containing
-  `src/root.zig`).  zignal 0.9.1 targets an earlier Zig std API;
+  `src/root.zig`). zignal 0.9.1 targets an earlier Zig std API;
   `wrappers/zig/patch_zignal.py` copies `ZIGNAL_SRC` into the build directory
   and applies small Zig 0.17 compatibility edits (no algorithm changes) before
-  building.  Its PNG file I/O is bypassed in the wrapper (uses
+  building. Its PNG file I/O is bypassed in the wrapper (uses
   `png.loadFromBytes`/`png.encode` and Zig 0.17 file I/O), and the wrapper
   zero-fills the destination because zignal's generic Lanczos path leaves
   border pixels unset.
 - **C / libvips 8.19.0:** build/install libvips 8.19.0 (for example with
-  meson/ninja into a prefix), then set `VIPS` to that prefix via the bench
-  workspace (the runner adds `$VIPS/lib` to `LD_LIBRARY_PATH`).  The C wrapper uses minimal
+  meson/ninja into a prefix), then set `VIPS` to that prefix (the runner adds
+  `$VIPS/lib` to `LD_LIBRARY_PATH`). The C wrapper uses minimal
   VIPS ABI declarations, so GLib headers are not needed at build time; only a
-  C compiler and `libvips.so` are required.  libvips is used only through the
+  C compiler and `libvips.so` are required. libvips is used only through the
   wrapper (LGPL, external program/library, never copied).
-- **Pillow 13.0.0 + numpy:** system Python packages (`python3 -c 'import
-  PIL, numpy'`).  `machine_info.py` records the versions.
+- **Pillow 13.0.0 + numpy:** Python packages (`python3 -c 'import
+  PIL, numpy'`). `machine_info.py` records the versions.
 
-### Building wrappers by hand
+### building wrappers by hand
 
 ```sh
-# Rust (outside repo build dir; example uses CARGO_HOME from the workspace):
+# Rust (build directory outside the repo):
 cd bench/compare/wrappers/rust
 CARGO_HOME=/path/to/cargo-cache CARGO_TARGET_DIR=/tmp/rust-target \
   /path/to/cargo build --release --locked --bins --offline
@@ -161,35 +175,38 @@ cc -O2 -o /tmp/vips_resize bench/compare/wrappers/c/vips_resize.c \
 LD_LIBRARY_PATH=/path/to/vips-install/lib /tmp/vips_resize in.png 2 out.png
 ```
 
-## Outputs and machine data
+## outputs and machine data
 
-- `results/compare/runs.csv` — every process run (warm-ups marked
+- `results/compare/runs.csv`: every process run (warm-ups marked
   `phase=warmup,round=0`; measured rounds `phase=measured,round=1..N`), with
   wall ms, peak RSS KiB, output bytes, closeness columns and status/error.
-- `results/compare/summary.md` — markdown comparison tables for 1 and 8
+- `results/compare/summary.md`: markdown comparison tables for 1 and 8
   threads (fastest first, absolute ms plus a multiplier where `1.0x` is the
   fastest implementation), geometric-mean comparison, output sizes, closeness, A/A noise,
   implementation versions/settings, method and notes/exclusions.
-- `results/compare/build_info.json` — versions and wrapper build flags
+- `results/compare/build_info.json`: versions and wrapper build flags
   recorded by the script (no absolute tool paths).
-- `results/compare/machine.md` — CPU/caches/RAM/OS/kernel/container/filesystem/
+- `results/compare/machine.md`: CPU/caches/RAM/OS/kernel/container/filesystem/
   load average and tool versions, produced by `machine_info.py`; hostname,
   usernames, home paths, IP/MAC addresses, serials, machine IDs and env var
   values are scrubbed.
 
-## Exclusions and caveats
+## exclusions and caveats
 
 - `stb_image_resize2` is excluded: it has no Lanczos filter (only Mitchell,
   Catmull-Rom, cubic, triangle, point/sampling variants).
 - libvips 8.19 `vips_resize` applies `LANCZOS3` for downscaling (`reduceh`/
   `reducev`), but its upscale path uses `vips_affine` with libvips' `bicubic`
-  interpolator.  It also does not premultiply alpha.  The final table records
+  interpolator. It also does not premultiply alpha. The final table records
   these facts; read vips upscale comparisons accordingly.
 - zignal 0.9.1's `.lanczos` path is a slow 2D 6×6 per-pixel interpolation, not
   separable, filters straight alpha, and leaves border pixels unset (zeroed by
-  the wrapper).  It is single-threaded.
+  the wrapper). It is single-threaded, and it is not an equivalent Lanczos3.
+- The Rust wrappers spend most of their whole-command time in the `image`
+  crate's single-threaded PNG encoder, so their rows are not a measure of the
+  resizer kernels alone, and 8 threads barely change them.
 - Blood Fast is the default compression mode; Blood Balanced is selected with
-  `BLOOD_LANCZOS_COMPRESS=balanced`.  Both are benchmarked.
-- The final committed `summary.md`/`runs.csv` should be produced on a quiet
-  machine by the supervisor; a smoke run is kept separately under
-  `results/compare/smoke/` if present.
+  `BLOOD_LANCZOS_COMPRESS=balanced`. Both are benchmarked.
+- Final numbers should be produced on a quiet machine. An earlier partial smoke
+  run is kept separately under `results/compare/smoke/`; it is not the final
+  result.
