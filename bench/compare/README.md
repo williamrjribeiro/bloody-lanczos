@@ -18,6 +18,12 @@ export VIPS=/path/to/vips-install      # prefix containing lib/libvips.so* and b
 
 python3 bench/compare/run_compare.py   # writes results/compare/{runs.csv,summary.md,build_info.json}
 python3 bench/compare/machine_info.py  # writes results/compare/machine.md
+
+To rewrite `summary.md` from an existing `runs.csv` without rerunning timings:
+
+```sh
+python3 bench/compare/run_compare.py --render-only
+```
 ```
 
 `run_compare.py` builds the wrappers under `results/tmp/compare-build/`
@@ -161,7 +167,8 @@ LD_LIBRARY_PATH=/path/to/vips-install/lib /tmp/vips_resize in.png 2 out.png
   `phase=warmup,round=0`; measured rounds `phase=measured,round=1..N`), with
   wall ms, peak RSS KiB, output bytes, closeness columns and status/error.
 - `results/compare/summary.md` — markdown comparison tables for 1 and 8
-  threads, relative-speed table, output sizes, closeness, A/A noise,
+  threads (fastest first, absolute ms plus a multiplier where `1.0x` is the
+  fastest implementation), geometric-mean comparison, output sizes, closeness, A/A noise,
   implementation versions/settings, method and notes/exclusions.
 - `results/compare/build_info.json` — versions and wrapper build flags
   recorded by the script (no absolute tool paths).

@@ -179,6 +179,26 @@ def md_table(header, rows):
     ) + "\n"
 
 
+def format_vs_fastest(value, fastest):
+    """Multiplier versus the fastest time. Keep 1.0x only for the reference itself."""
+    if value is None or not fastest:
+        return "n/a"
+    ratio = value / fastest
+    if value == fastest:
+        return "1.0x"
+    if ratio < 1.0:
+        text = f"{ratio:.2f}x"
+        if text in ("1.00x", "1.0x"):
+            text = f"{ratio:.3f}x"
+        return text
+    text = f"{ratio:.1f}x"
+    if text == "1.0x":
+        text = f"{ratio:.2f}x"
+    if text in ("1.00x", "1.0x"):
+        text = f"{ratio:.3f}x"
+    return text
+
+
 def geometric_mean(values):
     vals = [v for v in values if v is not None and v > 0]
     if not vals:
@@ -912,47 +932,87 @@ def write_summary(out_path, rows, impls, skipped, info, extra, args, cases, thre
             lines.append(f"- **{who}**: {why}")
         lines.append("")
 
-    # timing tables
+    # timing tables: one block per case, implementations as rows, fastest first.
+    # Each case/thread setting has its own 1.0x reference: the fastest median there.
+    lines.append(
+        "Timing tables list implementations as rows, fastest first. "
+        "Each cell shows the absolute median and a multiplier: `1.0x` is the fastest "
+        "implementation in that case and thread setting, and every other multiplier is "
+        "that implementation's median divided by the fastest median. "
+        "`blood_fast_aa` is the A/A duplicate of `blood_fast`, not a separate tool.\n"
+    )
     for threads in thread_settings:
-        lines.append(f"## Wall time, {threads} thread{'s' if threads != 1 else ''} (median ms)\n")
-        header = ["image", "factor"] + [SHORT.get(l, l) for l in labels]
-        trows = []
+        lines.append(f"## Wall time, {threads} thread{'s' if threads != 1 else ''} (median ms and vs fastest)\n")
         for im, f in case_labels:
-            row = [im, f]
+            lines.append(f"### {im}, factor {f}\n")
+            entries = []
             for l in labels:
                 v = med_wall(im, f, threads, l)
-                row.append("n/a" if v is None else f"{v:.1f}")
-            trows.append(row)
-        lines.append(md_table(header, trows))
-        lines.append("")
+                entries.append((l, v))
+            present = [v for l, v in entries if v is not None and l != "blood_fast_aa"]
+            if not present:
+                present = [v for _, v in entries if v is not None]
+            fastest = min(present) if present else None
+            entries.sort(key=lambda item: (item[1] is None, item[1] if item[1] is not None else 0.0, labels.index(item[0])))
+            trows = []
+            for l, v in entries:
+                if v is None or not fastest:
+                    trows.append([f"{l} ({SHORT.get(l, l)})", "n/a", "n/a"])
+                else:
+                    trows.append([f"{l} ({SHORT.get(l, l)})", f"{v:.1f} ms", format_vs_fastest(v, fastest)])
+            lines.append(md_table(["implementation", "median", "vs fastest"], trows))
+            lines.append("")
 
-    # relative speed table
-    lines.append("## Speed relative to blood_fast (geometric mean over cases)\n")
-    header = ["implementation"] + [f"{t}T vs blood_fast" for t in thread_settings] + [f"{t}T vs pillow" for t in thread_settings]
-    rrows = []
+    # geometric-mean comparison: absolute geomean of per-case medians, plus
+    # multiplier against the fastest geomean in that thread column.
+    lines.append("## Comparison (geometric mean of per-case median ms, fastest first)\n")
+    geo = {}
     for l in labels:
+        for t in thread_settings:
+            vals = []
+            for im, f in case_labels:
+                v = med_wall(im, f, t, l)
+                if v:
+                    vals.append(v)
+            geo[(l, t)] = geometric_mean(vals)
+    sort_thread = 8 if 8 in thread_settings else thread_settings[-1]
+    ordered = sorted(
+        labels,
+        key=lambda l: (
+            geo[(l, sort_thread)] is None,
+            geo[(l, sort_thread)] if geo[(l, sort_thread)] is not None else 0.0,
+            labels.index(l),
+        ),
+    )
+    fastest_geo = {}
+    for t in thread_settings:
+        vals = [geo[(l, t)] for l in labels if geo[(l, t)] is not None and l != "blood_fast_aa"]
+        if not vals:
+            vals = [geo[(l, t)] for l in labels if geo[(l, t)] is not None]
+        fastest_geo[t] = min(vals) if vals else None
+    header = ["implementation"]
+    for t in thread_settings:
+        header += [f"{t}T geomean", f"{t}T vs fastest"]
+    rrows = []
+    for l in ordered:
         row = [f"{l} ({SHORT.get(l, l)})"]
         for t in thread_settings:
-            ratios = []
-            for im, f in case_labels:
-                base = med_wall(im, f, t, "blood_fast")
-                v = med_wall(im, f, t, l)
-                if base and v:
-                    ratios.append(v / base)
-            gm = geometric_mean(ratios)
-            row.append("n/a" if gm is None else f"{gm:.2f}x")
-        for t in thread_settings:
-            ratios = []
-            for im, f in case_labels:
-                base = med_wall(im, f, t, "python_pillow")
-                v = med_wall(im, f, t, l)
-                if base and v:
-                    ratios.append(v / base)
-            gm = geometric_mean(ratios)
-            row.append("n/a" if gm is None else f"{gm:.2f}x")
+            v = geo[(l, t)]
+            base = fastest_geo[t]
+            if v is None or not base:
+                row += ["n/a", "n/a"]
+            else:
+                row += [f"{v:.1f} ms", format_vs_fastest(v, base)]
         rrows.append(row)
     lines.append(md_table(header, rrows))
-    lines.append("\nRatio = implementation median / reference median; >1 is slower than the reference, <1 faster. Pillow includes Python start-up.\n")
+    sort_note = f"{sort_thread}T"
+    lines.append(
+        f"\nSorted by {sort_note} geometric-mean time, fastest first. "
+        "The geomean is taken over the per-case median wall times. "
+        "`1.0x` is the fastest geomean in that thread column (the A/A duplicate is not used as the reference); every other multiplier is "
+        "that column's geomean divided by the fastest geomean in the same column. "
+        "1T and 8T each have their own `1.0x`. Pillow includes Python start-up.\n"
+    )
 
     # sizes
     lines.append("## Output file sizes (KiB)\n")
@@ -1071,6 +1131,86 @@ def write_summary(out_path, rows, impls, skipped, info, extra, args, cases, thre
     out_path.write_text("\n".join(lines) + "\n")
 
 
+
+def _csv_num(value, cast):
+    if value is None or value == "":
+        return None
+    return cast(value)
+
+
+def render_existing(args):
+    """Regenerate summary.md from committed runs.csv without rerunning the benchmark."""
+    out_dir = Path(args.out_dir).resolve()
+    csv_path = out_dir / "runs.csv"
+    info_path = out_dir / "build_info.json"
+    summary_path = out_dir / "summary.md"
+    if not csv_path.is_file():
+        sys.exit(f"runs.csv not found: {csv_path}")
+    if not info_path.is_file():
+        sys.exit(f"build_info.json not found: {info_path}")
+    binfo = json.loads(info_path.read_text())
+    run = binfo.get("run", {})
+    info = {k: v for k, v in binfo.items() if k != "run"}
+    rows = []
+    with open(csv_path, newline="") as f:
+        for raw in csv.DictReader(f):
+            row = dict(raw)
+            row["threads"] = int(row["threads"])
+            row["round"] = int(row["round"]) if row.get("round") not in (None, "") else 0
+            row["wall_ms"] = _csv_num(row.get("wall_ms"), float)
+            row["peak_rss_kib"] = _csv_num(row.get("peak_rss_kib"), float)
+            row["output_bytes"] = _csv_num(row.get("output_bytes"), float)
+            row["max_abs_diff"] = _csv_num(row.get("max_abs_diff"), float)
+            row["mean_abs_diff"] = _csv_num(row.get("mean_abs_diff"), float)
+            row["pct_gt1"] = _csv_num(row.get("pct_gt1"), float)
+            if row["max_abs_diff"] is not None and float(row["max_abs_diff"]).is_integer():
+                row["max_abs_diff"] = int(row["max_abs_diff"])
+            rows.append(row)
+    labels_present = []
+    for label in LABELS:
+        if any(r["label"] == label for r in rows):
+            labels_present.append(label)
+    for r in rows:
+        if r["label"] not in labels_present:
+            labels_present.append(r["label"])
+    impls = [{"label": label} for label in labels_present]
+    thread_settings = list(run.get("threads") or sorted({r["threads"] for r in rows}))
+    cases = run.get("images")
+    if not cases:
+        cases = []
+        seen = {}
+        for r in rows:
+            seen.setdefault(r["image"], [])
+            if r["factor"] not in seen[r["image"]]:
+                seen[r["image"]].append(r["factor"])
+        cases = [{"name": name, "factors": factors} for name, factors in seen.items()]
+    class Args:
+        pass
+    render_args = Args()
+    render_args.rounds = int(run.get("rounds", args.rounds))
+    render_args.seed = run.get("seed", args.seed)
+    load_start = run.get("load_start", [0, 0, 0])
+    load_end = run.get("load_end", [0, 0, 0])
+    start_time = run.get("start", "unknown")
+    end_time = run.get("end", "unknown")
+    preserved = ""
+    if summary_path.is_file():
+        old = summary_path.read_text()
+        marker = "## Supervisor review notes"
+        if marker in old:
+            preserved = old[old.index(marker):]
+    write_summary(
+        summary_path, rows, impls, [], info, {}, render_args,
+        cases, thread_settings, load_start, load_end, start_time, end_time,
+    )
+    if preserved:
+        text = summary_path.read_text().rstrip() + "\n\n" + preserved.lstrip()
+        if not text.endswith("\n"):
+            text += "\n"
+        summary_path.write_text(text)
+    print(f"rewrote {summary_path} from {csv_path}", file=sys.stderr)
+
+
 # ---------------------------------------------------------------------------
 # main
 # ---------------------------------------------------------------------------
@@ -1087,7 +1227,16 @@ def main():
     ap.add_argument("--no-build", action="store_true", help="skip building wrappers (reuse --build-dir)")
     ap.add_argument("--work-dir", default="", help="keep temporary work dir at this path")
     ap.add_argument("--keep-work", action="store_true")
+    ap.add_argument(
+        "--render-only",
+        action="store_true",
+        help="rewrite summary.md from an existing runs.csv and build_info.json; do not rerun timings",
+    )
     args = ap.parse_args()
+
+    if args.render_only:
+        render_existing(args)
+        return
 
     if args.rounds < 7:
         ap.error("--rounds must be at least 7 (the benchmark requires at least 7 measured rounds)")

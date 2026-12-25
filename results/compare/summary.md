@@ -10,54 +10,328 @@
 - Pixel closeness: 8-bit premultiplied RGBA vs Pillow LANCZOS (same metric as `scripts/compare_pillow.py`): max abs diff, mean abs diff, % of all RGBA samples with |diff| > 1. Computed once per implementation/image/factor from the thread-1 output.
 - Machine/OS details and tool versions are in `machine.md`; exact build metadata is in `build_info.json`.
 
-## Wall time, 1 thread (median ms)
+Timing tables list implementations as rows, fastest first. Each cell shows the absolute median and a multiplier: `1.0x` is the fastest implementation in that case and thread setting, and every other multiplier is that implementation's median divided by the fastest median. `blood_fast_aa` is the A/A duplicate of `blood_fast`, not a separate tool.
 
-| image | factor | blood_fast | blood_bal | blood_aa | fir | image | pic-scale | zignal | vips | pillow |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| syn_photo_640x480 | 2 | 31.5 | 51.0 | 30.4 | 360.8 | 411.7 | 355.0 | 502.4 | 103.8 | 478.2 |
-| syn_photo_640x480 | 4 | 90.0 | 169.9 | 87.5 | 964.4 | 1567.9 | 961.7 | 1906.0 | 315.3 | 1221.8 |
-| syn_photo_640x480 | -2 | 8.3 | 9.2 | 7.8 | 22.5 | 24.7 | 20.4 | 56.7 | 24.4 | 112.3 |
-| syn_photo_1600x1200 | 2 | 175.7 | 297.9 | 174.0 | 2207.5 | 2828.3 | 2232.5 | 3144.3 | 588.6 | 2621.7 |
-| syn_photo_1600x1200 | -2 | 37.8 | 42.0 | 37.2 | 119.7 | 133.6 | 108.7 | 328.7 | 84.5 | 290.5 |
-| syn_ui_800x600 | 2 | 9.7 | 9.9 | 9.6 | 32.3 | 94.5 | 31.2 | 594.4 | 63.5 | 158.5 |
-| syn_ui_800x600 | 4 | 23.1 | 24.3 | 23.6 | 109.0 | 513.2 | 112.3 | 2365.1 | 213.7 | 378.4 |
-| syn_ui_800x600 | -2 | 4.8 | 5.0 | 4.9 | 9.1 | 13.0 | 6.4 | 51.0 | 17.8 | 89.0 |
-| syn_rgba_soft_640x480 | 2 | 18.6 | 25.8 | 18.8 | 113.1 | 140.2 | 111.6 | 491.3 | 72.4 | 227.7 |
-| syn_rgba_soft_640x480 | -2 | 5.8 | 6.7 | 5.6 | 22.4 | 24.2 | 20.7 | 45.5 | 23.2 | 105.3 |
+## Wall time, 1 thread (median ms and vs fastest)
 
+### syn_photo_640x480, factor 2
 
-## Wall time, 8 threads (median ms)
-
-| image | factor | blood_fast | blood_bal | blood_aa | fir | image | pic-scale | zignal | vips | pillow |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| syn_photo_640x480 | 2 | 12.8 | 15.6 | 12.8 | 363.1 | 412.8 | 358.4 | 508.8 | 101.9 | 483.1 |
-| syn_photo_640x480 | 4 | 27.0 | 39.5 | 27.2 | 983.5 | 1640.4 | 985.3 | 1932.4 | 334.4 | 1245.6 |
-| syn_photo_640x480 | -2 | 8.2 | 8.6 | 7.6 | 22.5 | 24.0 | 19.9 | 56.8 | 23.1 | 111.8 |
-| syn_photo_1600x1200 | 2 | 55.6 | 74.9 | 52.9 | 2266.5 | 2807.8 | 2231.6 | 3287.5 | 569.2 | 2705.7 |
-| syn_photo_1600x1200 | -2 | 22.6 | 22.9 | 22.0 | 118.1 | 130.9 | 106.5 | 321.6 | 83.2 | 286.0 |
-| syn_ui_800x600 | 2 | 8.2 | 7.6 | 7.5 | 29.6 | 91.7 | 32.7 | 594.6 | 34.0 | 153.2 |
-| syn_ui_800x600 | 4 | 11.2 | 11.6 | 11.6 | 85.2 | 516.9 | 98.8 | 2316.6 | 88.8 | 375.8 |
-| syn_ui_800x600 | -2 | 4.9 | 5.2 | 5.1 | 10.0 | 13.0 | 7.8 | 49.2 | 16.1 | 89.8 |
-| syn_rgba_soft_640x480 | 2 | 9.3 | 10.9 | 10.1 | 110.9 | 141.6 | 113.3 | 481.7 | 66.1 | 223.0 |
-| syn_rgba_soft_640x480 | -2 | 6.9 | 6.8 | 6.5 | 21.8 | 22.7 | 21.5 | 45.7 | 21.8 | 107.9 |
+| implementation | median | vs fastest |
+| --- | --- | --- |
+| blood_fast_aa (blood_aa) | 30.4 ms | 0.97x |
+| blood_fast (blood_fast) | 31.5 ms | 1.0x |
+| blood_balanced (blood_bal) | 51.0 ms | 1.6x |
+| c_vips (vips) | 103.8 ms | 3.3x |
+| rust_pic_scale (pic-scale) | 355.0 ms | 11.3x |
+| rust_fast_image_resize (fir) | 360.8 ms | 11.4x |
+| rust_image (image) | 411.7 ms | 13.1x |
+| python_pillow (pillow) | 478.2 ms | 15.2x |
+| zig_zignal (zignal) | 502.4 ms | 15.9x |
 
 
-## Speed relative to blood_fast (geometric mean over cases)
+### syn_photo_640x480, factor 4
 
-| implementation | 1T vs blood_fast | 8T vs blood_fast | 1T vs pillow | 8T vs pillow |
+| implementation | median | vs fastest |
+| --- | --- | --- |
+| blood_fast_aa (blood_aa) | 87.5 ms | 0.97x |
+| blood_fast (blood_fast) | 90.0 ms | 1.0x |
+| blood_balanced (blood_bal) | 169.9 ms | 1.9x |
+| c_vips (vips) | 315.3 ms | 3.5x |
+| rust_pic_scale (pic-scale) | 961.7 ms | 10.7x |
+| rust_fast_image_resize (fir) | 964.4 ms | 10.7x |
+| python_pillow (pillow) | 1221.8 ms | 13.6x |
+| rust_image (image) | 1567.9 ms | 17.4x |
+| zig_zignal (zignal) | 1906.0 ms | 21.2x |
+
+
+### syn_photo_640x480, factor -2
+
+| implementation | median | vs fastest |
+| --- | --- | --- |
+| blood_fast_aa (blood_aa) | 7.8 ms | 0.94x |
+| blood_fast (blood_fast) | 8.3 ms | 1.0x |
+| blood_balanced (blood_bal) | 9.2 ms | 1.1x |
+| rust_pic_scale (pic-scale) | 20.4 ms | 2.4x |
+| rust_fast_image_resize (fir) | 22.5 ms | 2.7x |
+| c_vips (vips) | 24.4 ms | 2.9x |
+| rust_image (image) | 24.7 ms | 3.0x |
+| zig_zignal (zignal) | 56.7 ms | 6.8x |
+| python_pillow (pillow) | 112.3 ms | 13.5x |
+
+
+### syn_photo_1600x1200, factor 2
+
+| implementation | median | vs fastest |
+| --- | --- | --- |
+| blood_fast_aa (blood_aa) | 174.0 ms | 0.99x |
+| blood_fast (blood_fast) | 175.7 ms | 1.0x |
+| blood_balanced (blood_bal) | 297.9 ms | 1.7x |
+| c_vips (vips) | 588.6 ms | 3.4x |
+| rust_fast_image_resize (fir) | 2207.5 ms | 12.6x |
+| rust_pic_scale (pic-scale) | 2232.5 ms | 12.7x |
+| python_pillow (pillow) | 2621.7 ms | 14.9x |
+| rust_image (image) | 2828.3 ms | 16.1x |
+| zig_zignal (zignal) | 3144.3 ms | 17.9x |
+
+
+### syn_photo_1600x1200, factor -2
+
+| implementation | median | vs fastest |
+| --- | --- | --- |
+| blood_fast_aa (blood_aa) | 37.2 ms | 0.98x |
+| blood_fast (blood_fast) | 37.8 ms | 1.0x |
+| blood_balanced (blood_bal) | 42.0 ms | 1.1x |
+| c_vips (vips) | 84.5 ms | 2.2x |
+| rust_pic_scale (pic-scale) | 108.7 ms | 2.9x |
+| rust_fast_image_resize (fir) | 119.7 ms | 3.2x |
+| rust_image (image) | 133.6 ms | 3.5x |
+| python_pillow (pillow) | 290.5 ms | 7.7x |
+| zig_zignal (zignal) | 328.7 ms | 8.7x |
+
+
+### syn_ui_800x600, factor 2
+
+| implementation | median | vs fastest |
+| --- | --- | --- |
+| blood_fast_aa (blood_aa) | 9.6 ms | 0.99x |
+| blood_fast (blood_fast) | 9.7 ms | 1.0x |
+| blood_balanced (blood_bal) | 9.9 ms | 1.02x |
+| rust_pic_scale (pic-scale) | 31.2 ms | 3.2x |
+| rust_fast_image_resize (fir) | 32.3 ms | 3.4x |
+| c_vips (vips) | 63.5 ms | 6.6x |
+| rust_image (image) | 94.5 ms | 9.8x |
+| python_pillow (pillow) | 158.5 ms | 16.4x |
+| zig_zignal (zignal) | 594.4 ms | 61.6x |
+
+
+### syn_ui_800x600, factor 4
+
+| implementation | median | vs fastest |
+| --- | --- | --- |
+| blood_fast (blood_fast) | 23.1 ms | 1.0x |
+| blood_fast_aa (blood_aa) | 23.6 ms | 1.02x |
+| blood_balanced (blood_bal) | 24.3 ms | 1.1x |
+| rust_fast_image_resize (fir) | 109.0 ms | 4.7x |
+| rust_pic_scale (pic-scale) | 112.3 ms | 4.9x |
+| c_vips (vips) | 213.7 ms | 9.2x |
+| python_pillow (pillow) | 378.4 ms | 16.3x |
+| rust_image (image) | 513.2 ms | 22.2x |
+| zig_zignal (zignal) | 2365.1 ms | 102.2x |
+
+
+### syn_ui_800x600, factor -2
+
+| implementation | median | vs fastest |
+| --- | --- | --- |
+| blood_fast (blood_fast) | 4.8 ms | 1.0x |
+| blood_fast_aa (blood_aa) | 4.9 ms | 1.01x |
+| blood_balanced (blood_bal) | 5.0 ms | 1.1x |
+| rust_pic_scale (pic-scale) | 6.4 ms | 1.3x |
+| rust_fast_image_resize (fir) | 9.1 ms | 1.9x |
+| rust_image (image) | 13.0 ms | 2.7x |
+| c_vips (vips) | 17.8 ms | 3.7x |
+| zig_zignal (zignal) | 51.0 ms | 10.6x |
+| python_pillow (pillow) | 89.0 ms | 18.5x |
+
+
+### syn_rgba_soft_640x480, factor 2
+
+| implementation | median | vs fastest |
+| --- | --- | --- |
+| blood_fast (blood_fast) | 18.6 ms | 1.0x |
+| blood_fast_aa (blood_aa) | 18.8 ms | 1.01x |
+| blood_balanced (blood_bal) | 25.8 ms | 1.4x |
+| c_vips (vips) | 72.4 ms | 3.9x |
+| rust_pic_scale (pic-scale) | 111.6 ms | 6.0x |
+| rust_fast_image_resize (fir) | 113.1 ms | 6.1x |
+| rust_image (image) | 140.2 ms | 7.5x |
+| python_pillow (pillow) | 227.7 ms | 12.2x |
+| zig_zignal (zignal) | 491.3 ms | 26.4x |
+
+
+### syn_rgba_soft_640x480, factor -2
+
+| implementation | median | vs fastest |
+| --- | --- | --- |
+| blood_fast_aa (blood_aa) | 5.6 ms | 0.97x |
+| blood_fast (blood_fast) | 5.8 ms | 1.0x |
+| blood_balanced (blood_bal) | 6.7 ms | 1.2x |
+| rust_pic_scale (pic-scale) | 20.7 ms | 3.6x |
+| rust_fast_image_resize (fir) | 22.4 ms | 3.9x |
+| c_vips (vips) | 23.2 ms | 4.0x |
+| rust_image (image) | 24.2 ms | 4.2x |
+| zig_zignal (zignal) | 45.5 ms | 7.9x |
+| python_pillow (pillow) | 105.3 ms | 18.2x |
+
+
+## Wall time, 8 threads (median ms and vs fastest)
+
+### syn_photo_640x480, factor 2
+
+| implementation | median | vs fastest |
+| --- | --- | --- |
+| blood_fast_aa (blood_aa) | 12.8 ms | 0.998x |
+| blood_fast (blood_fast) | 12.8 ms | 1.0x |
+| blood_balanced (blood_bal) | 15.6 ms | 1.2x |
+| c_vips (vips) | 101.9 ms | 8.0x |
+| rust_pic_scale (pic-scale) | 358.4 ms | 28.0x |
+| rust_fast_image_resize (fir) | 363.1 ms | 28.3x |
+| rust_image (image) | 412.8 ms | 32.2x |
+| python_pillow (pillow) | 483.1 ms | 37.7x |
+| zig_zignal (zignal) | 508.8 ms | 39.7x |
+
+
+### syn_photo_640x480, factor 4
+
+| implementation | median | vs fastest |
+| --- | --- | --- |
+| blood_fast (blood_fast) | 27.0 ms | 1.0x |
+| blood_fast_aa (blood_aa) | 27.2 ms | 1.01x |
+| blood_balanced (blood_bal) | 39.5 ms | 1.5x |
+| c_vips (vips) | 334.4 ms | 12.4x |
+| rust_fast_image_resize (fir) | 983.5 ms | 36.4x |
+| rust_pic_scale (pic-scale) | 985.3 ms | 36.5x |
+| python_pillow (pillow) | 1245.6 ms | 46.1x |
+| rust_image (image) | 1640.4 ms | 60.7x |
+| zig_zignal (zignal) | 1932.4 ms | 71.5x |
+
+
+### syn_photo_640x480, factor -2
+
+| implementation | median | vs fastest |
+| --- | --- | --- |
+| blood_fast_aa (blood_aa) | 7.6 ms | 0.94x |
+| blood_fast (blood_fast) | 8.2 ms | 1.0x |
+| blood_balanced (blood_bal) | 8.6 ms | 1.1x |
+| rust_pic_scale (pic-scale) | 19.9 ms | 2.4x |
+| rust_fast_image_resize (fir) | 22.5 ms | 2.8x |
+| c_vips (vips) | 23.1 ms | 2.8x |
+| rust_image (image) | 24.0 ms | 2.9x |
+| zig_zignal (zignal) | 56.8 ms | 7.0x |
+| python_pillow (pillow) | 111.8 ms | 13.7x |
+
+
+### syn_photo_1600x1200, factor 2
+
+| implementation | median | vs fastest |
+| --- | --- | --- |
+| blood_fast_aa (blood_aa) | 52.9 ms | 0.95x |
+| blood_fast (blood_fast) | 55.6 ms | 1.0x |
+| blood_balanced (blood_bal) | 74.9 ms | 1.3x |
+| c_vips (vips) | 569.2 ms | 10.2x |
+| rust_pic_scale (pic-scale) | 2231.6 ms | 40.2x |
+| rust_fast_image_resize (fir) | 2266.5 ms | 40.8x |
+| python_pillow (pillow) | 2705.7 ms | 48.7x |
+| rust_image (image) | 2807.8 ms | 50.5x |
+| zig_zignal (zignal) | 3287.5 ms | 59.2x |
+
+
+### syn_photo_1600x1200, factor -2
+
+| implementation | median | vs fastest |
+| --- | --- | --- |
+| blood_fast_aa (blood_aa) | 22.0 ms | 0.97x |
+| blood_fast (blood_fast) | 22.6 ms | 1.0x |
+| blood_balanced (blood_bal) | 22.9 ms | 1.01x |
+| c_vips (vips) | 83.2 ms | 3.7x |
+| rust_pic_scale (pic-scale) | 106.5 ms | 4.7x |
+| rust_fast_image_resize (fir) | 118.1 ms | 5.2x |
+| rust_image (image) | 130.9 ms | 5.8x |
+| python_pillow (pillow) | 286.0 ms | 12.6x |
+| zig_zignal (zignal) | 321.6 ms | 14.2x |
+
+
+### syn_ui_800x600, factor 2
+
+| implementation | median | vs fastest |
+| --- | --- | --- |
+| blood_fast_aa (blood_aa) | 7.5 ms | 0.98x |
+| blood_balanced (blood_bal) | 7.6 ms | 1.0x |
+| blood_fast (blood_fast) | 8.2 ms | 1.1x |
+| rust_fast_image_resize (fir) | 29.6 ms | 3.9x |
+| rust_pic_scale (pic-scale) | 32.7 ms | 4.3x |
+| c_vips (vips) | 34.0 ms | 4.5x |
+| rust_image (image) | 91.7 ms | 12.0x |
+| python_pillow (pillow) | 153.2 ms | 20.1x |
+| zig_zignal (zignal) | 594.6 ms | 78.1x |
+
+
+### syn_ui_800x600, factor 4
+
+| implementation | median | vs fastest |
+| --- | --- | --- |
+| blood_fast (blood_fast) | 11.2 ms | 1.0x |
+| blood_balanced (blood_bal) | 11.6 ms | 1.04x |
+| blood_fast_aa (blood_aa) | 11.6 ms | 1.04x |
+| rust_fast_image_resize (fir) | 85.2 ms | 7.6x |
+| c_vips (vips) | 88.8 ms | 7.9x |
+| rust_pic_scale (pic-scale) | 98.8 ms | 8.8x |
+| python_pillow (pillow) | 375.8 ms | 33.6x |
+| rust_image (image) | 516.9 ms | 46.2x |
+| zig_zignal (zignal) | 2316.6 ms | 206.8x |
+
+
+### syn_ui_800x600, factor -2
+
+| implementation | median | vs fastest |
+| --- | --- | --- |
+| blood_fast (blood_fast) | 4.9 ms | 1.0x |
+| blood_fast_aa (blood_aa) | 5.1 ms | 1.1x |
+| blood_balanced (blood_bal) | 5.2 ms | 1.1x |
+| rust_pic_scale (pic-scale) | 7.8 ms | 1.6x |
+| rust_fast_image_resize (fir) | 10.0 ms | 2.1x |
+| rust_image (image) | 13.0 ms | 2.7x |
+| c_vips (vips) | 16.1 ms | 3.3x |
+| zig_zignal (zignal) | 49.2 ms | 10.1x |
+| python_pillow (pillow) | 89.8 ms | 18.4x |
+
+
+### syn_rgba_soft_640x480, factor 2
+
+| implementation | median | vs fastest |
+| --- | --- | --- |
+| blood_fast (blood_fast) | 9.3 ms | 1.0x |
+| blood_fast_aa (blood_aa) | 10.1 ms | 1.1x |
+| blood_balanced (blood_bal) | 10.9 ms | 1.2x |
+| c_vips (vips) | 66.1 ms | 7.1x |
+| rust_fast_image_resize (fir) | 110.9 ms | 11.9x |
+| rust_pic_scale (pic-scale) | 113.3 ms | 12.1x |
+| rust_image (image) | 141.6 ms | 15.2x |
+| python_pillow (pillow) | 223.0 ms | 23.9x |
+| zig_zignal (zignal) | 481.7 ms | 51.6x |
+
+
+### syn_rgba_soft_640x480, factor -2
+
+| implementation | median | vs fastest |
+| --- | --- | --- |
+| blood_fast_aa (blood_aa) | 6.5 ms | 0.96x |
+| blood_balanced (blood_bal) | 6.8 ms | 1.0x |
+| blood_fast (blood_fast) | 6.9 ms | 1.01x |
+| rust_pic_scale (pic-scale) | 21.5 ms | 3.2x |
+| c_vips (vips) | 21.8 ms | 3.2x |
+| rust_fast_image_resize (fir) | 21.8 ms | 3.2x |
+| rust_image (image) | 22.7 ms | 3.3x |
+| zig_zignal (zignal) | 45.7 ms | 6.7x |
+| python_pillow (pillow) | 107.9 ms | 15.9x |
+
+
+## Comparison (geometric mean of per-case median ms, fastest first)
+
+| implementation | 1T geomean | 1T vs fastest | 8T geomean | 8T vs fastest |
 | --- | --- | --- | --- | --- |
-| blood_fast (blood_fast) | 1.00x | 1.00x | 0.07x | 0.04x |
-| blood_balanced (blood_bal) | 1.28x | 1.12x | 0.09x | 0.05x |
-| blood_fast_aa (blood_aa) | 0.99x | 0.99x | 0.07x | 0.04x |
-| rust_fast_image_resize (fir) | 4.97x | 8.14x | 0.35x | 0.34x |
-| rust_image (image) | 7.68x | 12.77x | 0.54x | 0.53x |
-| rust_pic_scale (pic-scale) | 4.66x | 7.95x | 0.33x | 0.33x |
-| zig_zignal (zignal) | 18.60x | 31.15x | 1.30x | 1.30x |
-| c_vips (vips) | 3.94x | 5.50x | 0.28x | 0.23x |
-| python_pillow (pillow) | 14.28x | 24.00x | 1.00x | 1.00x |
+| blood_fast_aa (blood_aa) | 20.9 ms | 0.99x | 12.5 ms | 0.99x |
+| blood_fast (blood_fast) | 21.2 ms | 1.0x | 12.6 ms | 1.0x |
+| blood_balanced (blood_bal) | 27.1 ms | 1.3x | 14.1 ms | 1.1x |
+| c_vips (vips) | 83.3 ms | 3.9x | 69.4 ms | 5.5x |
+| rust_pic_scale (pic-scale) | 98.6 ms | 4.7x | 100.3 ms | 7.9x |
+| rust_fast_image_resize (fir) | 105.3 ms | 5.0x | 102.7 ms | 8.1x |
+| rust_image (image) | 162.6 ms | 7.7x | 161.1 ms | 12.8x |
+| python_pillow (pillow) | 302.4 ms | 14.3x | 302.8 ms | 24.0x |
+| zig_zignal (zignal) | 393.9 ms | 18.6x | 393.1 ms | 31.2x |
 
 
-Ratio = implementation median / reference median; >1 is slower than the reference, <1 faster. Pillow includes Python start-up.
+Sorted by 8T geometric-mean time, fastest first. The geomean is taken over the per-case median wall times. `1.0x` is the fastest geomean in that thread column (the A/A duplicate is not used as the reference); every other multiplier is that column's geomean divided by the fastest geomean in the same column. 1T and 8T each have their own `1.0x`. Pillow includes Python start-up.
 
 ## Output file sizes (KiB)
 
@@ -228,7 +502,6 @@ A/A median |difference|: 2.91%; max: 9.33% (across cases and thread settings).
 - Exclusions: `stb_image_resize2` was excluded because it has no Lanczos filter (its filters include Mitchell, Catmull-Rom, cubic, triangle, point/sampling variants, but not Lanczos3). No real/testdata images are used. Factors 2, 4 and -2 are the default matrix (factor 5 is supported via `--factors 2,4,5,-2` but was left out of the default set to keep the large-image/zignal runs bounded; the 1600x1200 image's x4 case is also omitted because zignal's 2D kernel would make a 30.7 MP output dominate the run).
 - `blood_fast_aa` is intentionally a second label for the same `blood_fast` binary/settings; it is included in the tables and in the A/A noise section, not as a distinct implementation.
 - SHA-256 of the Blood binary used: `44b5204ba749ac032baf141c96e029a911f444d3c3fab9f32d08664d19159ad0`.
-
 
 ## Supervisor review notes
 
