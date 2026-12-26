@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="112" viewBox="0 0 880 112" role="img" aria-label="bloody-lanczos">
+  <rect width="880" height="112" fill="#0a0a0a"/>
+  <rect y="108" width="880" height="4" fill="#dc1f3a"/>
+  <g transform="translate(28 18) scale(0.175) translate(-376 -307)">
+    <path fill="#dc1f3a" d="M 494.75 307.37 A 20.0 20.0 0 0 1 529.25 307.37 L 648.24 509.99 A 158.0 158.0 0 1 1 375.76 509.99 Z"/>
+  </g>
+  <text x="96" y="62" fill="#f2f2f2" font-family="ui-sans-serif, system-ui, Segoe UI, Helvetica, Arial, sans-serif" font-size="34" font-weight="700">bloody-lanczos</text>
+  <text x="97" y="88" fill="#8a8a8a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14">Lanczos3 PNG resizer, written in Blood</text>
+</svg>

@@ -1,4 +1,14 @@
+<p align="center">
+  <img src="docs/readme-banner.svg" alt="bloody-lanczos: Lanczos3 PNG resizer, written in Blood" width="720">
+</p>
+
 # bloody-lanczos
+
+<p>
+  <a href="https://blood-lang.org"><img src="docs/badge-blood.svg" alt="Blood 0.0.21" height="20"></a>
+  <img src="docs/badge-lanczos.svg" alt="Lanczos3 PNG" height="20">
+  <a href="LICENSE"><img src="docs/badge-mit.svg" alt="MIT licence" height="20"></a>
+</p>
 
 **a stupidly fast Lanczos3 PNG resizer, written in [Blood](https://blood-lang.org).**
 
